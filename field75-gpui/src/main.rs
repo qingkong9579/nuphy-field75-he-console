@@ -12,7 +12,9 @@ mod media;
 mod mhub;
 mod model;
 mod onnx_infer;
+mod preset_preview;
 mod screen;
+mod updater;
 mod vision;
 
 use std::cell::Cell;
@@ -25,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, deferred, div, img, point, px, rgb, size, Bounds, Context, Div, DragMoveEvent, Empty,
+    canvas, deferred, div, img, point, px, relative, rgb, size, Bounds, Context, Div, DragMoveEvent, Empty,
     Entity, Focusable, FontWeight, Image, ImageFormat, InteractiveElement, MouseButton, MouseDownEvent,
     PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, Subscription, Task, TitlebarOptions, Window, WindowBounds,
@@ -247,16 +249,18 @@ enum Page {
     Music,
     Sync,
     Cloud,
+    About,
 }
 
 impl Page {
-    const ALL: [Page; 4] = [Page::Effects, Page::Music, Page::Sync, Page::Cloud];
+    const ALL: [Page; 5] = [Page::Effects, Page::Music, Page::Sync, Page::Cloud, Page::About];
     fn num(self) -> &'static str {
         match self {
             Page::Effects => "01",
             Page::Music => "02",
             Page::Sync => "03",
             Page::Cloud => "04",
+            Page::About => "05",
         }
     }
     fn title(self) -> &'static str {
@@ -265,6 +269,7 @@ impl Page {
             Page::Music => "音乐律动",
             Page::Sync => "光影同步",
             Page::Cloud => "云端社区",
+            Page::About => "关于",
         }
     }
     fn tag(self) -> &'static str {
@@ -273,6 +278,7 @@ impl Page {
             Page::Music => "MUSIC",
             Page::Sync => "SYNC",
             Page::Cloud => "CLOUD",
+            Page::About => "ABOUT",
         }
     }
 }
@@ -436,6 +442,10 @@ struct CloudUi {
     favorites: Vec<mhub::CloudFavorite>,
     favorites_path: PathBuf,
     favorites_only: bool,
+    /// GIF 缩略预览的时间基准；切换列表 / 刷新时归零，让新卡片从首帧开始。
+    thumb_epoch: Instant,
+    /// 缩略动效时钟已发出多少次有效刷新（仅诊断 / 回归用，不存盘）。
+    thumb_ticks: u64,
 }
 
 impl CloudUi {
@@ -483,6 +493,92 @@ impl CloudUi {
             favorites,
             favorites_path,
             favorites_only: false,
+            thumb_epoch: Instant::now(),
+            thumb_ticks: 0,
+        }
+    }
+}
+
+enum AboutEvent {
+    Checked {
+        seq: u64,
+        result: Result<updater::ReleaseCheck, String>,
+    },
+    Progress {
+        seq: u64,
+        got: u64,
+        total: u64,
+    },
+    Downloaded {
+        seq: u64,
+        result: Result<(PathBuf, String, u64), String>,
+    },
+}
+
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate {
+        release: updater::ReleaseInfo,
+    },
+    Available {
+        release: updater::ReleaseInfo,
+    },
+    Downloading {
+        release: updater::ReleaseInfo,
+        got: u64,
+        total: u64,
+    },
+    Ready {
+        release: updater::ReleaseInfo,
+        staged: PathBuf,
+        bytes: u64,
+    },
+    Installing {
+        release: updater::ReleaseInfo,
+    },
+    Error {
+        message: String,
+    },
+}
+
+struct AboutUi {
+    state: UpdateUiState,
+    rx: Option<Receiver<AboutEvent>>,
+    seq: u64,
+    attempted: bool,
+    /// 失败后保留最近一次可下载的 Release，允许直接重试下载。
+    last_release: Option<updater::ReleaseInfo>,
+}
+
+impl AboutUi {
+    fn new() -> Self {
+        Self {
+            state: UpdateUiState::Idle,
+            rx: None,
+            seq: 0,
+            attempted: false,
+            last_release: None,
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        matches!(
+            self.state,
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+        )
+    }
+
+    fn status_label(&self) -> &'static str {
+        match self.state {
+            UpdateUiState::Idle => "待检查",
+            UpdateUiState::Checking => "检查中",
+            UpdateUiState::UpToDate { .. } => "已是最新",
+            UpdateUiState::Available { .. } => "有新版本",
+            UpdateUiState::Downloading { .. } => "下载中",
+            UpdateUiState::Ready { .. } => "等待重启",
+            UpdateUiState::Installing { .. } => "正在切换",
+            UpdateUiState::Error { .. } => "需要重试",
         }
     }
 }
@@ -560,6 +656,8 @@ struct Field75App {
     page: Page,
     /// 迈从公开云端社区浏览器（第四页）。
     cloud: CloudUi,
+    /// 关于 / 应用更新（第五页）。
+    about: AboutUi,
     /// gpui-base 单行输入框（社区搜索）。
     cloud_search: Entity<InputState>,
     _cloud_search_sub: Subscription,
@@ -580,6 +678,8 @@ struct Field75App {
     /// 上一次渲染时 LightState 的指纹：变化后短时间内保持逐帧重绘，等引擎线程把新帧画出来。
     ui_signature: u64,
     ui_grace_until: Instant,
+    /// 云端 GIF 缩略动效的时钟：只负责到点叫醒 GPUI；没有可见动态卡片时降频空转。
+    _cloud_thumb_task: Option<Task<()>>,
 }
 
 impl Field75App {
@@ -596,11 +696,14 @@ impl Field75App {
         // `FIELD75_EFFECT=game` 直接打开「光影同步 → 游戏联动」页；`cloud` 直接打开云端社区页。
         let mut want_game_page = false;
         let mut want_cloud_page = std::env::var("FIELD75_CLOUD_PAGE").is_ok();
+        let mut want_about_page = std::env::var("FIELD75_ABOUT_PAGE").is_ok();
         if let Ok(id) = std::env::var("FIELD75_EFFECT") {
             if id == "game" {
                 want_game_page = true;
             } else if id == "cloud" {
                 want_cloud_page = true;
+            } else if id == "about" {
+                want_about_page = true;
             } else {
                 let kind = match id.as_str() {
                     "solid" => EffectKind::Solid,
@@ -693,6 +796,8 @@ impl Field75App {
             (Page::Sync, SyncMode::Game)
         } else if want_cloud_page {
             (Page::Cloud, SyncMode::Screen)
+        } else if want_about_page {
+            (Page::About, SyncMode::Screen)
         } else if init_effect == EffectKind::Screen {
             (Page::Sync, SyncMode::Screen)
         } else if is_audio(init_effect) {
@@ -841,6 +946,7 @@ impl Field75App {
             last_media_error: None,
             page,
             cloud,
+            about: AboutUi::new(),
             cloud_search,
             _cloud_search_sub,
             foreground,
@@ -859,7 +965,30 @@ impl Field75App {
             ),
             ui_signature: 0,
             ui_grace_until: Instant::now() + Duration::from_secs(2),
+            _cloud_thumb_task: None,
         };
+        // 仅用于云端 GIF 缩略轮播的轻量时钟：不像整页 60fps 重绘，约 8fps 更新小预览；
+        // 不在云端页 / 非动态卡片时降为每 350ms 只检查一次，不触发重绘。
+        app._cloud_thumb_task = Some(cx.spawn(async move |this, cx| loop {
+            let active = this
+                .update(cx, |this, _| this.cloud_thumbnails_active())
+                .unwrap_or(false);
+            cx.background_executor()
+                .timer(Duration::from_millis(if active { 120 } else { 350 }))
+                .await;
+            if this
+                .update(cx, |this, cx| {
+                    if !this.cloud_thumbnails_active() {
+                        return;
+                    }
+                    this.cloud.thumb_ticks = this.cloud.thumb_ticks.wrapping_add(1);
+                    cx.notify();
+                })
+                .is_err()
+            {
+                break;
+            }
+        }));
         app.sync_color_picker_from_target(window, cx);
         if let Ok(value) = std::env::var("FIELD75_COLOR_PICKER") {
             app.color.open = true;
@@ -870,6 +999,9 @@ impl Field75App {
         }
         if page == Page::Cloud {
             app.cloud_request(true);
+        }
+        if page == Page::About {
+            app.about_request_check(cx);
         }
         if std::env::var("FIELD75_AUTO_SWITCH").ok().as_deref() == Some("1") {
             app.auto_set_enabled(true, cx);
@@ -1406,7 +1538,7 @@ impl Field75App {
     }
 
     /// 切换一级分区（Hive 式：灯效 / 音乐律动 / 光影同步）。
-    fn switch_page(&mut self, page: Page) {
+    fn switch_page(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page == page {
             return;
         }
@@ -1434,6 +1566,14 @@ impl Field75App {
                 self.open_picker = None;
                 if !self.cloud.attempted && !self.cloud.loading {
                     self.cloud_request(true);
+                }
+            }
+            Page::About => {
+                // 关于 / 更新页同样不改变灯效；第一次进入时检查一次公开 Release。
+                self.page = Page::About;
+                self.open_picker = None;
+                if !self.about.attempted {
+                    self.about_request_check(cx);
                 }
             }
         }
@@ -1745,6 +1885,107 @@ fn hex_rgb(v: [u8; 3]) -> gpui::Rgba {
     rgb(((v[0] as u32) << 16) | ((v[1] as u32) << 8) | v[2] as u32)
 }
 
+/// 只用系统 URL 协议处理器打开本项目的 GitHub 页面，不经过 cmd/shell 拼接。
+fn open_project_url(url: &str) {
+    if !url.starts_with(updater::REPOSITORY_URL) {
+        return;
+    }
+    let _ = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// 把 GitHub Release 的 Markdown 压成适合关于页的短行（只做展示清理，不执行任何内容）。
+fn release_notes_lines(body: &str, max_lines: usize) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    for raw in body.lines() {
+        if out.len() >= max_lines {
+            break;
+        }
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with("```")
+            || line.starts_with("<!--")
+            || line.starts_with("---")
+            || line.starts_with("![")
+        {
+            continue;
+        }
+        let heading = line.starts_with('#');
+        let mut text = line.trim_start_matches('#').trim().to_string();
+        let bullet = text.starts_with("- ") || text.starts_with("* ");
+        if bullet {
+            text = format!("· {}", text[2..].trim());
+        }
+        text = text
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "")
+            .replace("###", "");
+        if !bullet && !heading {
+            text = text.trim_start_matches("> ").to_string();
+        }
+        // [文字](链接) → 文字（只保留可读部分，不发外链）。
+        while let Some(start) = text.find('[') {
+            let Some(mid) = text[start..].find("](") else { break };
+            let mid = start + mid;
+            let Some(end) = text[mid + 2..].find(')') else { break };
+            let end = mid + 2 + end;
+            let label = text[start + 1..mid].to_string();
+            text.replace_range(start..=end, &label);
+        }
+        let text = truncate(text.trim(), 96);
+        if !text.is_empty() {
+            out.push((text, heading));
+        }
+    }
+    out
+}
+
+fn about_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    primary: bool,
+    enabled: bool,
+) -> Stateful<Div> {
+    let button = div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .h(px(34.))
+        .px(px(15.))
+        .rounded(px(3.))
+        .border_1()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .child(label.into());
+    if !enabled {
+        button
+            .bg(c(0xe8e5de))
+            .border_color(c(LINE2))
+            .text_color(c(FAINT))
+    } else if primary {
+        button
+            .bg(c(INK))
+            .border_color(c(INK))
+            .text_color(c(0xffffff))
+            .cursor_pointer()
+            .hover(|s| s.bg(c(0x2f2d29)))
+    } else {
+        button
+            .bg(c(0xffffff))
+            .border_color(c(LINE))
+            .text_color(c(INK_SOFT))
+            .cursor_pointer()
+            .hover(|s| s.bg(c(PANEL)))
+    }
+}
+
 fn blend(base: [u8; 3], top: [u8; 3], t: f32) -> [u8; 3] {
     let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).clamp(0.0, 255.0) as u8;
     [f(base[0], top[0]), f(base[1], top[1]), f(base[2], top[2])]
@@ -1954,6 +2195,240 @@ impl Field75App {
     // 迈从公开云端社区：抓取、导入、预览
     // ------------------------------------------------------------------
 
+    /// 关于页「检查更新」：后台请求 GitHub 最新正式 Release；已有检查 / 下载进行中时忽略重复点击。
+    fn about_request_check(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.about.state,
+            UpdateUiState::Checking
+                | UpdateUiState::Downloading { .. }
+                | UpdateUiState::Ready { .. }
+                | UpdateUiState::Installing { .. }
+        ) {
+            return;
+        }
+        self.about.seq = self.about.seq.wrapping_add(1);
+        let seq = self.about.seq;
+        self.about.attempted = true;
+        self.about.last_release = None;
+        self.about.state = UpdateUiState::Checking;
+        self.about.rx = None;
+        let (tx, rx) = mpsc::channel::<AboutEvent>();
+        let current = updater::CURRENT_VERSION.to_string();
+        match std::thread::Builder::new()
+            .name("field75-update-check".into())
+            .spawn(move || {
+                let result = updater::fetch_latest(&current);
+                let _ = tx.send(AboutEvent::Checked { seq, result });
+            }) {
+            Ok(_) => self.about.rx = Some(rx),
+            Err(e) => {
+                self.about.state = UpdateUiState::Error {
+                    message: format!("无法启动更新检查线程：{e}"),
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    /// 下载并校验安装包：只在当前可执行文件旁写 `.update` 暂存，校验通过后等用户确认重启。
+    fn about_download(&mut self, release: updater::ReleaseInfo, cx: &mut Context<Self>) {
+        if self.about.is_busy() {
+            return;
+        }
+        let Some(asset) = release.install.clone() else {
+            self.about.state = UpdateUiState::Error {
+                message: "该 Release 没有提供带 SHA-256 摘要的 Field75HE.exe，请打开 Release 页面手动下载。".into(),
+            };
+            cx.notify();
+            return;
+        };
+        let current = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(e) => {
+                self.about.state = UpdateUiState::Error {
+                    message: format!("无法确定当前程序路径：{e}"),
+                };
+                cx.notify();
+                return;
+            }
+        };
+        let staged = match updater::update_staged_path(&current) {
+            Ok(path) => path,
+            Err(e) => {
+                self.about.state = UpdateUiState::Error { message: e };
+                cx.notify();
+                return;
+            }
+        };
+        self.about.seq = self.about.seq.wrapping_add(1);
+        let seq = self.about.seq;
+        self.about.last_release = Some(release.clone());
+        let total = asset.size;
+        self.about.state = UpdateUiState::Downloading {
+            release,
+            got: 0,
+            total,
+        };
+        let (tx, rx) = mpsc::channel::<AboutEvent>();
+        let progress_tx = tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("field75-update-download".into())
+            .spawn(move || {
+                let result = updater::download_and_verify(&asset, &staged, |got, total| {
+                    let _ = progress_tx.send(AboutEvent::Progress { seq, got, total });
+                })
+                .map(|(sha256, bytes)| (staged, sha256, bytes));
+                let _ = tx.send(AboutEvent::Downloaded { seq, result });
+            });
+        match spawned {
+            Ok(_) => self.about.rx = Some(rx),
+            Err(e) => {
+                self.about.state = UpdateUiState::Error {
+                    message: format!("无法启动更新下载线程：{e}"),
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    /// 轮询更新检查 / 下载线程的事件；后台线程不直接碰 UI 状态。
+    fn about_poll(&mut self) {
+        loop {
+            let event = match self.about.rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(event)) => event,
+                Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                    self.about.rx = None;
+                    if self.about.is_busy() {
+                        self.about.state = UpdateUiState::Error {
+                            message: "更新后台线程意外退出，请重试".into(),
+                        };
+                    }
+                    break;
+                }
+                Some(Err(mpsc::TryRecvError::Empty)) | None => break,
+            };
+            match event {
+                AboutEvent::Checked { seq, result } if seq == self.about.seq => {
+                    self.about.rx = None;
+                    match result {
+                        Ok(check) => {
+                            let available = check.is_available();
+                            let release = check.release().clone();
+                            self.about.last_release = Some(release.clone());
+                            self.about.state = if available {
+                                UpdateUiState::Available { release }
+                            } else {
+                                UpdateUiState::UpToDate { release }
+                            };
+                        }
+                        Err(message) => self.about.state = UpdateUiState::Error { message },
+                    }
+                }
+                AboutEvent::Progress { seq, got, total } if seq == self.about.seq => {
+                    if let UpdateUiState::Downloading {
+                        got: current_got,
+                        total: current_total,
+                        ..
+                    } = &mut self.about.state
+                    {
+                        *current_got = got;
+                        if total > 0 {
+                            *current_total = total;
+                        }
+                    }
+                }
+                AboutEvent::Downloaded { seq, result } if seq == self.about.seq => {
+                    self.about.rx = None;
+                    let release = self.about.last_release.clone();
+                    match (result, release) {
+                        (Ok((staged, _verified_sha256, bytes)), Some(release)) => {
+                            self.about.state = UpdateUiState::Ready {
+                                release,
+                                staged,
+                                bytes,
+                            };
+                        }
+                        (Err(message), _) => self.about.state = UpdateUiState::Error { message },
+                        _ => {
+                            self.about.state = UpdateUiState::Error {
+                                message: "下载完成但丢失 Release 信息，请重新检查更新".into(),
+                            };
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 用户确认「立即重启并安装」：再次核对暂存哈希 → 启动独立安装助手 → 正常退出。
+    /// 实时输出仍占用键盘时先要求交还，避免更新重启打断亮度恢复。
+    fn about_apply_update(&mut self, cx: &mut Context<Self>) {
+        let (release, staged) = match &self.about.state {
+            UpdateUiState::Ready { release, staged, .. } => (release.clone(), staged.clone()),
+            _ => return,
+        };
+        if self.hub.is_output_running() {
+            self.toast = Some((
+                "请先点右下角「交还键盘」停止实时输出并恢复亮度，再安装更新".into(),
+                Instant::now(),
+            ));
+            cx.notify();
+            return;
+        }
+        let Some(asset) = release.install.as_ref() else {
+            self.about.state = UpdateUiState::Error {
+                message: "Release 缺少可校验的安装包，请打开 Release 页面手动下载".into(),
+            };
+            cx.notify();
+            return;
+        };
+        if let Err(message) = updater::verify_staged_file(&staged, &asset.sha256) {
+            self.about.state = UpdateUiState::Error { message };
+            cx.notify();
+            return;
+        }
+        let current = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(e) => {
+                self.about.state = UpdateUiState::Error {
+                    message: format!("无法确定当前程序路径：{e}"),
+                };
+                cx.notify();
+                return;
+            }
+        };
+        match updater::spawn_install_helper(&current, &staged) {
+            Ok(log_path) => {
+                self.about.state = UpdateUiState::Installing { release };
+                self.toast = Some((
+                    format!(
+                        "正在退出并安装更新；若新版本未启动，查看 {}",
+                        log_path.display()
+                    ),
+                    Instant::now(),
+                ));
+                cx.notify();
+                cx.quit();
+            }
+            Err(message) => {
+                self.about.state = UpdateUiState::Error { message };
+                cx.notify();
+            }
+        }
+    }
+
+    /// 只有停在云端页且列表里有可解码、至少两帧的 GIF 时，缩略预览才需要自动刷新。
+    fn cloud_thumbnails_active(&self) -> bool {
+        self.page == Page::Cloud
+            && self.cloud.kind == mhub::CloudKind::Gif
+            && self.cloud.cards.iter().any(|card| {
+                card.kind == mhub::CloudKind::Gif
+                    && card.available
+                    && card.draft.as_ref().is_some_and(|draft| draft.frames.len() > 1)
+            })
+    }
+
     /// 后台线程请求公开云端列表；`reset=true` 从第一页刷新，否则加载下一页。
     fn cloud_request(&mut self, reset: bool) {
         if self.cloud.favorites_only {
@@ -1988,6 +2463,7 @@ impl Field75App {
             self.cloud.preview_id = None;
             self.cloud.loaded_at = None;
             self.cloud.exhausted = false;
+            self.cloud.thumb_epoch = Instant::now();
         }
         self.cloud.attempted = true;
         self.cloud.loading = true;
@@ -2044,6 +2520,7 @@ impl Field75App {
                         self.cloud.page = reply.page;
                         self.cloud.loaded_at = Some(Instant::now());
                         self.cloud.error = None;
+                        self.cloud.thumb_epoch = Instant::now();
                     }
                     Err(e) => {
                         self.cloud.error = Some(e);
@@ -2221,6 +2698,7 @@ impl Field75App {
         self.cloud.exhausted = false;
         self.cloud.error = None;
         self.cloud.loaded_at = None;
+        self.cloud.thumb_epoch = Instant::now();
         let (tx, rx) = mpsc::channel::<CloudReply>();
         self.cloud.rx = Some(rx);
         let model = self.model.clone();
@@ -2773,7 +3251,7 @@ impl Field75App {
                 .child(div().flex_1().child(page.title()))
                 .child(mono(page.tag(), 7.5, if active { 0x9fe3d2 } else { FAINT }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.switch_page(page);
+                    this.switch_page(page, cx);
                     cx.notify();
                 }));
             if active {
@@ -2790,6 +3268,7 @@ impl Field75App {
             Page::Music => ("选择灯效", "MUSIC"),
             Page::Sync => ("同步模式", "MODES"),
             Page::Cloud => ("数据源", "PUBLIC FEED"),
+            Page::About => ("应用信息", "BUILD / UPDATES"),
         };
         let mut list = div().flex().flex_col().gap(px(1.));
         match self.page {
@@ -3022,6 +3501,49 @@ impl Field75App {
                         .text_size(px(8.5))
                         .text_color(c(FAINT))
                         .child("只读公开列表 · 匿名 · 不登录"),
+                );
+            }
+            Page::About => {
+                let status_color = match self.about.state {
+                    UpdateUiState::UpToDate { .. } | UpdateUiState::Ready { .. } => MINT,
+                    UpdateUiState::Available { .. } => 0xff5a1f,
+                    UpdateUiState::Error { .. } => CORAL,
+                    UpdateUiState::Checking | UpdateUiState::Downloading { .. } => 0x4f7dff,
+                    _ => FAINT,
+                };
+                for (label, value, color) in [
+                    ("当前版本", format!("v{}", updater::CURRENT_VERSION), INK),
+                    (
+                        "更新状态",
+                        self.about.status_label().to_string(),
+                        status_color,
+                    ),
+                    ("更新通道", "GitHub 正式版".to_string(), INK_SOFT),
+                    ("程序架构", "Windows x64".to_string(), INK_SOFT),
+                ] {
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .h(px(32.))
+                            .px(px(8.))
+                            .rounded(px(3.))
+                            .bg(c(0xffffff))
+                            .border_1()
+                            .border_color(c(LINE2))
+                            .mb(px(4.))
+                            .child(mono(label, 9., MUTED))
+                            .child(mono(value, 9., color).font_weight(FontWeight::SEMIBOLD)),
+                    );
+                }
+                list = list.child(
+                    div()
+                        .mt(px(8.))
+                        .px(px(8.))
+                        .text_size(px(8.5))
+                        .text_color(c(FAINT))
+                        .child("只连接 GitHub 公开 Release · 不上传场景 / 键盘数据"),
                 );
             }
         }
@@ -5758,6 +6280,730 @@ impl Field75App {
         main
     }
 
+    /// 「关于」页：版本、GitHub Releases 检查、下载校验与重启安装，以及本机适配声明。
+    fn about_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let version = updater::CURRENT_VERSION;
+        let connected = *self.hub.connected.lock().unwrap();
+        let state = &self.about.state;
+        let status_label = self.about.status_label();
+        let (accent, badge_bg, badge_fg, headline, desc): (u32, u32, u32, String, String) =
+            match state {
+                UpdateUiState::Idle => (
+                    INK_SOFT,
+                    0xece9e2,
+                    MUTED,
+                    "检查是否有新版本".into(),
+                    "从公开 GitHub Releases 获取最新正式版；只读取版本与发布说明，不上传设备、场景或使用数据。".into(),
+                ),
+                UpdateUiState::Checking => (
+                    0x4f7dff,
+                    0xe8edff,
+                    0x3455c4,
+                    "正在检查更新…".into(),
+                    "正在连接 GitHub API 的 /releases/latest · 只比较语义版本，不自动安装预发布版。".into(),
+                ),
+                UpdateUiState::UpToDate { release } => (
+                    MINT,
+                    0xe3f3ed,
+                    0x006f58,
+                    "当前已是最新正式版".into(),
+                    format!(
+                        "本机 v{version} · GitHub 最新正式版 {} · {}",
+                        release.tag, release.title
+                    ),
+                ),
+                UpdateUiState::Available { release } => {
+                    let hint = if release.install.is_some() {
+                        format!(
+                            "当前 v{version} → 最新 {}。下载后核对 SHA-256 与 PE 文件头，再退出应用、替换并自动重启。",
+                            release.tag
+                        )
+                    } else {
+                        format!(
+                            "发现 {}，但该 Release 没有带摘要的 Field75HE.exe 安装包，请打开发布页面手动下载。",
+                            release.tag
+                        )
+                    };
+                    (0xff5a1f, 0xffe9dd, 0xb33515, format!("发现新版本 {}", release.tag), hint)
+                }
+                UpdateUiState::Downloading { release, .. } => (
+                    0x4f7dff,
+                    0xe8edff,
+                    0x3455c4,
+                    format!("正在下载 {}", release.tag),
+                    "下载到当前程序旁的 .update 暂存文件；在大小与 SHA-256 校验全部通过前，不会改动正在运行的版本。".into(),
+                ),
+                UpdateUiState::Ready { release, .. } => (
+                    MINT,
+                    0xe3f3ed,
+                    0x006f58,
+                    format!("{} 已下载并通过校验", release.tag),
+                    "点「立即重启并安装」后应用退出；独立安装助手会备份旧版为 .old、替换程序并重新启动。若程序正在输出灯效，请先交还键盘。".into(),
+                ),
+                UpdateUiState::Installing { release } => (
+                    MINT,
+                    0xe3f3ed,
+                    0x006f58,
+                    format!("正在切换到 {}…", release.tag),
+                    "安装助手正在等待旧进程退出，随后替换并启动新版本。".into(),
+                ),
+                UpdateUiState::Error { message } => (
+                    CORAL,
+                    0xf6ebe6,
+                    CORAL,
+                    "这次没有完成更新".into(),
+                    message.clone(),
+                ),
+            };
+
+        // ---------- 顶部版本铭牌 ----------
+        let header = div()
+            .flex()
+            .items_end()
+            .justify_between()
+            .pb(px(14.))
+            .border_b_1()
+            .border_color(c(LINE))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(mono("ABOUT / VERSION & UPDATES", 8.5, FAINT))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(text_of("关于 Field75", 30., INK, FontWeight::SEMIBOLD))
+                            .child(mono("DESKTOP CONSOLE · WINDOWS x64", 9.5, MUTED)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(c(MUTED))
+                            .child("版本、发布记录与应用更新。只连接本项目公开的 GitHub Releases。"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .font_family("Cascadia Mono")
+                            .text_size(px(36.))
+                            .text_color(c(INK))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("v{version}")),
+                    )
+                    .child(mono("CURRENT VERSION", 7.5, FAINT)),
+            );
+
+        // ---------- 左：更新主卡 ----------
+        let mut update_body = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(18.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(mono("APPLICATION UPDATE", 8.5, FAINT))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(px(24.))
+                            .px(px(9.))
+                            .rounded(px(3.))
+                            .bg(c(badge_bg))
+                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(c(accent)))
+                            .child(mono(status_label, 9., badge_fg)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(24.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(INK))
+                    .child(headline),
+            )
+            .child(
+                div()
+                    .max_w(px(720.))
+                    .text_size(px(11.5))
+                    .text_color(c(if matches!(state, UpdateUiState::Error { .. }) { CORAL } else { MUTED }))
+                    .child(desc),
+            );
+
+        // 下载进度：相对宽度条 + 已下载 / 总量。
+        if let UpdateUiState::Downloading { release, got, total } = state {
+            let total = if *total > 0 {
+                *total
+            } else {
+                release.install.as_ref().map(|asset| asset.size).unwrap_or(0)
+            };
+            let frac = if total > 0 {
+                (*got as f32 / total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            update_body = update_body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .pt(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(mono(
+                                format!(
+                                    "{:.1} / {:.1} MB",
+                                    *got as f64 / 1_048_576.0,
+                                    total as f64 / 1_048_576.0
+                                ),
+                                9.5,
+                                INK_SOFT,
+                            ))
+                            .child(mono(format!("{:.0}%", frac * 100.0), 9.5, INK)),
+                    )
+                    .child(
+                        div()
+                            .h(px(8.))
+                            .w_full()
+                            .rounded(px(4.))
+                            .overflow_hidden()
+                            .bg(c(0xe3e0d8))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(frac))
+                                    .rounded(px(4.))
+                                    .bg(c(0x4f7dff)),
+                            ),
+                    ),
+            );
+        }
+
+        if let UpdateUiState::Ready { release, staged, bytes } = state {
+            if let Some(asset) = release.install.as_ref() {
+                update_body = update_body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(12.))
+                        .py(px(9.))
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(ca(0x008f7240))
+                        .bg(c(0xedf7f3))
+                        .child(mono("READY", 8., 0x006f58).font_weight(FontWeight::SEMIBOLD))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(10.5))
+                                .text_color(c(INK_SOFT))
+                                .child(format!(
+                                    "{} · {:.1} MB · SHA-256 已校验",
+                                    staged
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "Field75HE.exe.update".into()),
+                                    if *bytes > 0 { *bytes as f64 / 1_048_576.0 } else { asset.size as f64 / 1_048_576.0 }
+                                )),
+                        ),
+                );
+            }
+        }
+
+        if let UpdateUiState::UpToDate { release } = state {
+            let date: String = release.published_at.chars().take(10).collect();
+            update_body = update_body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(c(LINE2))
+                    .bg(c(PANEL))
+                    .child(mono("LATEST", 8., 0x006f58).font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(10.5))
+                            .text_color(c(INK_SOFT))
+                            .child(format!("{} · 发布于 {date}", release.title)),
+                    )
+                    .child(mono(&release.tag, 9., MUTED)),
+            );
+        }
+
+        let show_release = match state {
+            UpdateUiState::Available { release }
+            | UpdateUiState::Downloading { release, .. }
+            | UpdateUiState::Ready { release, .. } => Some(release),
+            _ => None,
+        };
+        if let Some(release) = show_release {
+            let mut notes = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(13.))
+                .rounded(px(3.))
+                .border_1()
+                .border_color(c(LINE2))
+                .bg(c(PANEL))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pb(px(2.))
+                        .child(mono(format!("RELEASE NOTES · {}", release.tag), 8., FAINT))
+                        .child(mono(
+                            format!(
+                                "发布 {}",
+                                release.published_at.chars().take(16).collect::<String>()
+                            ),
+                            8.,
+                            FAINT,
+                        )),
+                );
+            let lines = release_notes_lines(&release.notes, 8);
+            if lines.is_empty() {
+                notes = notes.child(div().text_size(px(10.5)).text_color(c(MUTED)).child("该版本没有填写更新说明。"));
+            }
+            for (line, heading) in lines {
+                let mut row = div()
+                    .text_size(px(if heading { 11.2 } else { 10.5 }))
+                    .text_color(c(if heading { INK } else { INK_SOFT }));
+                if heading {
+                    row = row.font_weight(FontWeight::SEMIBOLD);
+                }
+                notes = notes.child(row.child(line));
+            }
+            update_body = update_body.child(notes);
+        }
+
+        // 按状态提供唯一明确主操作 + 手动发布页兜底。
+        let mut actions = div().flex().items_center().gap(px(8.)).pt(px(4.));
+        match state {
+            UpdateUiState::Idle | UpdateUiState::UpToDate { .. } => {
+                actions = actions
+                    .child(
+                        about_button("about-check-update", "检查更新", true, true)
+                            .on_click(cx.listener(|this, _, _, cx| this.about_request_check(cx))),
+                    )
+                    .child(
+                        about_button("about-open-releases", "打开 Releases", false, true)
+                            .on_click(cx.listener(|_, _, _, _| open_project_url(updater::RELEASES_URL))),
+                    );
+            }
+            UpdateUiState::Checking => {
+                actions = actions
+                    .child(about_button("about-check-update", "正在检查…", true, false))
+                    .child(
+                        about_button("about-open-releases", "打开 Releases", false, true)
+                            .on_click(cx.listener(|_, _, _, _| open_project_url(updater::RELEASES_URL))),
+                    );
+            }
+            UpdateUiState::Available { release } => {
+                if release.install.is_some() {
+                    let next = release.clone();
+                    actions = actions
+                        .child(
+                            about_button(
+                                "about-download-update",
+                                format!("下载更新 {}", release.tag),
+                                true,
+                                true,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| this.about_download(next.clone(), cx))),
+                        )
+                        .child(
+                            about_button("about-open-releases", "打开发布页面", false, true)
+                                .on_click(cx.listener(|_, _, _, _| open_project_url(updater::RELEASES_URL))),
+                        );
+                } else {
+                    actions = actions
+                        .child(
+                            about_button("about-open-releases", "打开发布页面", true, true)
+                                .on_click(cx.listener(|_, _, _, _| open_project_url(updater::RELEASES_URL))),
+                        )
+                        .child(
+                            about_button("about-check-update", "重新检查", false, true)
+                                .on_click(cx.listener(|this, _, _, cx| this.about_request_check(cx))),
+                        );
+                }
+            }
+            UpdateUiState::Downloading { .. } => {
+                actions = actions
+                    .child(about_button("about-download-update", "正在下载并校验…", true, false))
+                    .child(
+                        about_button("about-open-releases", "打开 Releases", false, true)
+                            .on_click(cx.listener(|_, _, _, _| open_project_url(updater::RELEASES_URL))),
+                    );
+            }
+            UpdateUiState::Ready { .. } => {
+                actions = actions
+                    .child(
+                        about_button("about-install-update", "立即重启并安装", true, true)
+                            .on_click(cx.listener(|this, _, _, cx| this.about_apply_update(cx))),
+                    )
+                    .child(
+                        about_button("about-open-releases", "打开发布页面", false, true)
+                            .on_click(cx.listener(|_, _, _, _| open_project_url(updater::RELEASES_URL))),
+                    );
+            }
+            UpdateUiState::Installing { .. } => {
+                actions = actions
+                    .child(about_button("about-install-update", "正在重启并安装…", true, false));
+            }
+            UpdateUiState::Error { .. } => {
+                let retry_release = self
+                    .about
+                    .last_release
+                    .clone()
+                    .filter(|release| release.install.is_some());
+                if let Some(next) = retry_release {
+                    actions = actions
+                        .child(
+                            about_button("about-download-update", "重试下载", true, true)
+                                .on_click(cx.listener(move |this, _, _, cx| this.about_download(next.clone(), cx))),
+                        )
+                        .child(
+                            about_button("about-check-update", "重新检查", false, true)
+                                .on_click(cx.listener(|this, _, _, cx| this.about_request_check(cx))),
+                        );
+                } else {
+                    actions = actions
+                        .child(
+                            about_button("about-check-update", "重新检查", true, true)
+                                .on_click(cx.listener(|this, _, _, cx| this.about_request_check(cx))),
+                        )
+                        .child(
+                            about_button("about-open-releases", "打开发布页面", false, true)
+                                .on_click(cx.listener(|_, _, _, _| open_project_url(updater::RELEASES_URL))),
+                        );
+                }
+            }
+        }
+        update_body = update_body.child(actions).child(mono(
+            "只访问 GitHub 公开 Releases · 不下载预发布版 · 不上传设备 / 场景数据 · 失败不会改动旧版",
+            8.,
+            FAINT,
+        ));
+
+        let update_card = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .rounded(px(4.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(c(LINE))
+            .bg(c(CARD))
+            .child(div().h(px(4.)).w_full().flex_shrink_0().bg(c(accent)))
+            .child(update_body);
+
+        // ---------- 右：本机信息 / 链接 / 声明 ----------
+        let mut device_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(16.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(c(LINE))
+            .bg(c(CARD))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(mono("THIS DEVICE", 8., FAINT))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(c(if connected { MINT } else { 0xb7b3aa })),
+                            )
+                            .child(mono(
+                                if connected { "HID 输出中" } else { "HID 待接管" },
+                                8.5,
+                                if connected { 0x006f58 } else { MUTED },
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(INK))
+                    .child("Field75 HE V2"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .text_size(px(10.5))
+                    .text_color(c(MUTED))
+                    .child("83 个可寻址灯位 · 93 个实体键帽")
+                    .child("NuPhyIO 2.2.9 EG 协议 / 固件 112 基线"),
+            );
+        let mut metrics = div().flex().gap(px(7.));
+        for (value, label) in [("83", "可寻址灯位"), ("93", "实体键帽"), ("1 B", "硬件亮度写入")] {
+            metrics = metrics.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .p(px(9.))
+                    .rounded(px(3.))
+                    .bg(c(PANEL))
+                    .border_1()
+                    .border_color(c(LINE2))
+                    .child(mono(value, 16., INK).font_weight(FontWeight::SEMIBOLD))
+                    .child(div().text_size(px(8.5)).text_color(c(MUTED)).child(label)),
+            );
+        }
+        device_card = device_card.child(metrics);
+
+        let mut links = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .p(px(14.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(c(LINE))
+            .bg(c(CARD))
+            .child(mono("PROJECT / LINKS", 8., FAINT).mb(px(4.)).px(px(4.)));
+        for (row_id, title, detail, url, bar) in [
+            (
+                "about-link-repo",
+                "GitHub 源码与文档",
+                "qingkong9579/nuphy-field75-he-console",
+                updater::REPOSITORY_URL,
+                MINT,
+            ),
+            (
+                "about-link-releases",
+                "Releases 与更新日志",
+                "github.com/qingkong9579/nuphy-field75-he-console/releases",
+                updater::RELEASES_URL,
+                0x4f7dff,
+            ),
+            (
+                "about-link-issues",
+                "问题反馈",
+                "github.com/qingkong9579/nuphy-field75-he-console/issues",
+                updater::ISSUES_URL,
+                0xff5a1f,
+            ),
+        ] {
+            links = links.child(
+                div()
+                    .id(row_id)
+                    .debug_selector(move || row_id.to_string())
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .p(px(8.))
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(PANEL)))
+                    .child(div().w(px(3.)).h(px(26.)).rounded(px(1.5)).bg(c(bar)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(div().text_size(px(11.5)).text_color(c(INK)).child(title))
+                            .child(mono(detail, 7.5, FAINT)),
+                    )
+                    .child(mono("↗", 13., FAINT))
+                    .on_click(cx.listener(move |_, _, _, _| open_project_url(url))),
+            );
+        }
+
+        let note_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(16.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(c(LINE2))
+            .bg(c(PANEL))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(2.))
+                            .bg(c(INK))
+                            .text_size(px(7.5))
+                            .text_color(c(0xffffff))
+                            .child("UNOFFICIAL"),
+                    )
+                    .child(mono("非官方适配项目", 9.5, INK_SOFT).font_weight(FontWeight::SEMIBOLD)),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(c(MUTED))
+                    .child("与 NuPhy / NuPhyIO 官方无隶属关系。仅适配 Field75 HE V2 实时逐键灯效与官方全局亮度，不替代官方固件更新工具。"),
+            )
+            .child(mono("Rust · GPUI · hidapi · ONNX Runtime", 8., FAINT));
+
+        let right_col = div()
+            .w(px(338.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(device_card)
+            .child(links)
+            .child(note_card);
+
+        div()
+            .id("about-page")
+            .debug_selector(|| "about-page".to_string())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .px(px(28.))
+            .pt(px(14.))
+            .pb(px(16.))
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(14.))
+                    .pt(px(14.))
+                    .child(update_card)
+                    .child(right_col),
+            )
+    }
+
+    /// 按 Field75 HE V2 的真实键位画一张云端预设缩略图：93 个实体键全部出现，
+    /// 83 个可编程灯位取当前转换帧的 RGB，G1–G8 / Vol- / ☀+ 保持无 RGB 的实物样式。
+    /// 静态只画首帧；GIF 页签按各预设转换后的帧延迟循环（与卡片加载共用时间基准）。
+    fn preset_keyboard_preview(&self, colors: &[[u8; 3]], available: bool) -> Div {
+        use preset_preview::{cap_style, PREVIEW_WIDTH};
+        let bezel = 6.0_f32;
+        let inner_w = PREVIEW_WIDTH - bezel * 2.0;
+        let bounds = &self.model.bounds;
+        let unit = inner_w / bounds.width;
+        let inner_h = unit * bounds.height;
+        let outer_h = inner_h + bezel * 2.0;
+        let gap = (unit * 0.10).clamp(0.55, 1.15);
+        let radius = (unit * 0.15).clamp(1.4, 2.3);
+        let mut layer = div().relative().w(px(inner_w)).h(px(inner_h));
+        for key in self.model.visible_keys() {
+            let x = (key.x - bounds.min_x) * unit + gap * 0.5;
+            let y = (key.y - bounds.min_y) * unit + gap * 0.5;
+            let w = (key.w * unit - gap).max(3.0);
+            let h = (key.h * unit - gap).max(2.4);
+            let style = cap_style(&key.label, key.led, colors);
+            let mut cap = div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(radius))
+                .overflow_hidden()
+                .bg(hex_rgb(style.fill))
+                .border_1()
+                .border_color(ca(if style.lit {
+                    0x40000000
+                } else if style.programmable {
+                    0x30000000
+                } else {
+                    0x24000000
+                }))
+                .flex()
+                .items_center()
+                .justify_center();
+            // 微型键帽字样是“像键盘”的质感来源；极长键名放不下时宁可不画，不截成残字。
+            let font_px = ((h * 0.62).min(unit * 0.45)).clamp(3.2, 5.2);
+            let ems: f32 = key
+                .label
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+                        0.66
+                    } else if ch.is_ascii() {
+                        0.55
+                    } else {
+                        1.0
+                    }
+                })
+                .sum();
+            if ems * font_px <= w - 1.6 {
+                cap = cap.child(
+                    div()
+                        .whitespace_nowrap()
+                        .line_height(px(font_px))
+                        .text_size(px(font_px))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hex_rgb(style.legend))
+                        .child(key.label.clone()),
+                );
+            }
+            layer = layer.child(cap);
+        }
+        div()
+            .w(px(PREVIEW_WIDTH))
+            .h(px(outer_h))
+            .flex_shrink_0()
+            .rounded(px(6.5))
+            .p(px(bezel))
+            .bg(c(if available { 0xd9d5cb } else { 0xd2cfc7 }))
+            .border_1()
+            .border_color(c(0xb5b0a6))
+            .opacity(if available { 1.0 } else { 0.45 })
+            .child(layer)
+    }
+
     fn cloud_card(&self, card: &mhub::CloudCard, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = card.item.id;
         let previewing = self.cloud.preview_id == Some(id);
@@ -5766,31 +7012,50 @@ impl Field75App {
             mhub::CloudKind::Still => 0xff5a1f,
             mhub::CloudKind::Gif => 0x5b6cff,
         };
-        let mut swatch = div()
-            .w(px(54.))
-            .h_full()
-            .flex_shrink_0()
-            .rounded(px(3.))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .border_1()
-            .border_color(c(LINE2));
-        for idx in 0..3 {
-            let col = card.preview.get(idx).copied().unwrap_or([72, 70, 66]);
-            swatch = swatch.child(div().flex_1().w_full().bg(hex_rgb(col)));
-        }
-        let meta = format!("#{id} · {}", truncate(&card.device, 16));
+        let elapsed_ms = self.cloud.thumb_epoch.elapsed().as_millis() as u64;
+        let colors: &[[u8; 3]] = card
+            .draft
+            .as_ref()
+            .and_then(|draft| {
+                preset_preview::visible_frame(
+                    &draft.frames,
+                    &draft.delays_cs,
+                    draft.kind,
+                    elapsed_ms,
+                    self.page == Page::Cloud && self.cloud.kind == mhub::CloudKind::Gif,
+                )
+            })
+            .unwrap_or(&[]);
+        let preview = div()
+            .id(format!("cloud-thumb-{id}"))
+            .debug_selector(move || format!("cloud-thumb-{id}"))
+            .child(self.preset_keyboard_preview(colors, card.available));
+        let dynamic_frames = card
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.kind == mhub::CloudKind::Gif && draft.frames.len() > 1);
+        let meta = format!("#{id} · 源 {} → Field75 HE V2", truncate(&card.device, 12));
         let frame_info = if !card.available {
             "不可用".to_string()
         } else if card.kind == mhub::CloudKind::Gif {
             if card.frames > mhub::MAX_GIF_FRAMES {
-                format!("{} → {} 帧 · {:.1}s", card.frames, mhub::MAX_GIF_FRAMES, card.duration_ms as f64 / 1000.0)
+                format!(
+                    "{} → {} 帧 · {:.1}s{}",
+                    card.frames,
+                    mhub::MAX_GIF_FRAMES,
+                    card.duration_ms as f64 / 1000.0,
+                    if dynamic_frames { " · 缩略逐帧轮播" } else { "" }
+                )
             } else {
-                format!("{} 帧 · {:.1}s", card.frames, card.duration_ms as f64 / 1000.0)
+                format!(
+                    "{} 帧 · {:.1}s{}",
+                    card.frames,
+                    card.duration_ms as f64 / 1000.0,
+                    if dynamic_frames { " · 缩略逐帧轮播" } else { "" }
+                )
             }
         } else {
-            "1 帧 · 逐键静态".to_string()
+            "1 帧 · 逐键静态 · 83 灯位映射".to_string()
         };
         let stat = if let Some(err) = &card.decode_error {
             format!("不可用：{}", truncate(err, 30))
@@ -5810,6 +7075,8 @@ impl Field75App {
                 .flex()
                 .items_center()
                 .gap(px(6.))
+                .min_w(px(0.))
+                .overflow_hidden()
                 .child(mono(meta, 8., FAINT))
                 .child(
                     div()
@@ -5821,16 +7088,21 @@ impl Field75App {
                         .text_color(c(0xffffff))
                         .child(card.kind.short()),
                 )
-                .child(mono(frame_info, 8., FAINT)),
+                .child(div().flex_1()),
         );
         info = info.child(
             div()
+                .whitespace_nowrap()
+                .overflow_hidden()
                 .text_size(px(14.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(c(if card.available { INK } else { MUTED }))
                 .child(truncate(&card.title, 22)),
         );
         info = info.child(div().text_size(px(9.)).text_color(c(stat_color)).child(stat));
+        if card.available {
+            info = info.child(mono(frame_info, 8., FAINT).whitespace_nowrap());
+        }
 
         let mut actions = div().flex().flex_col().items_end().gap(px(5.));
         let favorited = self.cloud_is_favorite(id, card.kind);
@@ -5922,14 +7194,14 @@ impl Field75App {
             .gap(px(12.))
             .flex_1()
             .min_w(px(0.))
-            .h(px(108.))
+            .h(px(120.))
             .p(px(10.))
             .rounded(px(3.))
             .border_1()
             .border_color(c(if previewing { MINT } else { LINE2 }))
             .bg(c(if previewing { 0xffffff } else { CARD }))
             .hover(|s| s.bg(c(0xffffff)))
-            .child(swatch)
+            .child(preview)
             .child(info)
             .child(actions)
     }
@@ -6076,6 +7348,7 @@ impl Render for Field75App {
         // 云端列表在后台线程抓取；每帧开头无阻塞轮询结果（加载中会持续 request animation frame）。
         self.cloud_poll_search();
         self.cloud_poll();
+        self.about_poll();
         // 音频线程可能因为所选设备被拔掉而回落到系统默认；在界面刷新时把选择同步回“跟随系统默认”。
         self.reconcile_audio_selection();
         let state = self.hub.state();
@@ -6117,6 +7390,8 @@ impl Render for Field75App {
                     .child(self.sidebar(&state, cx));
                 if self.page == Page::Cloud {
                     main = main.child(self.cloud_page(window, cx));
+                } else if self.page == Page::About {
+                    main = main.child(self.about_page(cx));
                 } else {
                     main = main
                         .child(self.stage(&state, &frame, cx))
@@ -6226,6 +7501,7 @@ impl Render for Field75App {
             || connected
             || transport_busy
             || self.cloud.loading
+            || self.about.is_busy()
             || self.cloud.search_deadline.is_some()
             || Instant::now() < self.ui_grace_until
             || snapshot_waiting;
@@ -6274,6 +7550,76 @@ fn main() {
             "FOREGROUND exe={:?}",
             foreground::foreground_process_name().map(|p| foreground::normalize_exe_name(&p))
         );
+        return;
+    }
+    if std::env::var("FIELD75_UPDATE_PROBE").is_ok() {
+        let started = Instant::now();
+        let probe_current = std::env::var("FIELD75_UPDATE_PROBE_CURRENT")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| updater::CURRENT_VERSION.into());
+        match updater::fetch_latest(&probe_current) {
+            Ok(check) => {
+                let info = check.release();
+                println!(
+                    "update probe: available={} current=v{} latest={} title={:?} published={} elapsed_ms={}",
+                    check.is_available(),
+                    probe_current,
+                    info.tag,
+                    info.title,
+                    info.published_at,
+                    started.elapsed().as_millis()
+                );
+                match &info.install {
+                    Some(asset) => println!(
+                        "  install asset: {} {} bytes sha256={} url={}",
+                        asset.name, asset.size, asset.sha256, asset.url
+                    ),
+                    None => println!("  install asset: unavailable (manual Release download only)"),
+                }
+                if let Ok(dest) = std::env::var("FIELD75_UPDATE_PROBE_DOWNLOAD") {
+                    let dest = if dest.is_empty() || dest == "1" {
+                        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("target")
+                            .join("update-probe")
+                            .join(updater::RELEASE_ASSET_NAME)
+                    } else {
+                        PathBuf::from(dest)
+                    };
+                    if let Some(parent) = dest.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Some(asset) = &info.install {
+                        let mut last_report = u64::MAX;
+                        match updater::download_and_verify(asset, &dest, |got, total| {
+                            if last_report == u64::MAX
+                                || got >= last_report.saturating_add(8 * 1024 * 1024)
+                                || got == total
+                            {
+                                println!("  download {got} / {total} bytes");
+                                last_report = got;
+                            }
+                        }) {
+                            Ok((sha256, bytes)) => {
+                                println!(
+                                    "  download ok: {bytes} bytes sha256={sha256} total_elapsed_ms={}",
+                                    started.elapsed().as_millis()
+                                );
+                                let _ = std::fs::remove_file(&dest);
+                            }
+                            Err(e) => {
+                                eprintln!("  download failed: {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("update probe failed after {} ms: {e}", started.elapsed().as_millis());
+                std::process::exit(1);
+            }
+        }
         return;
     }
     // 无 GUI 探针：验证公开云端抓取 + 解码 + 转换（可选写出 GIF 素材）
@@ -7230,6 +8576,197 @@ mod ui_tests {
         assert!(pending.is_none());
         assert!(!loading);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 云端缩略图回归：转换后的 Draft 直接驱动 Field75 实体布局卡片；GIF 只在自己的
+    /// 云端页签里唤醒缩略时钟，离开后停止；卡宽 / 操作按钮仍完整可点。
+    #[gpui::test]
+    fn cloud_thumbnails_render_field75_and_animate_only_on_cloud_gif_tab(cx: &mut TestAppContext) {
+        cx.update(|cx| gpui_kit::base::init(cx));
+        let (app, cx) = cx.add_window_view(|window, cx| Field75App::new(window, cx));
+        cx.run_until_parked();
+        let id = 424242_u64;
+        let mut frame_a = vec![[0u8; 3]; 88];
+        let mut frame_b = vec![[0u8; 3]; 88];
+        // Esc / J：两帧互换，模拟真实 GIF 的逐键变色，并带一部分未点亮键 / 非 RGB 键。
+        frame_a[41] = [255, 0, 0];
+        frame_a[0] = [0, 222, 176];
+        frame_b[41] = [0, 80, 255];
+        frame_b[0] = [255, 200, 0];
+        let draft = mhub::Draft {
+            id,
+            title: "双帧测试".into(),
+            device: "Ace 75".into(),
+            author: "测试作者".into(),
+            share_code: "THUMB".into(),
+            kind: mhub::CloudKind::Gif,
+            frames: vec![frame_a, frame_b],
+            delays_cs: vec![5, 5],
+            source_frames: 2,
+            duration_ms: 100,
+            notes: Vec::new(),
+            unmapped: Vec::new(),
+            invalid_colors: 0,
+        };
+        let card = mhub::CloudCard {
+            item: mhub::CloudItem {
+                id,
+                create_name: Some("测试作者".into()),
+                device_name: Some("Ace 75".into()),
+                down_num: Some(1200),
+                like_num: Some(34),
+                collect_num: Some(56),
+                ..Default::default()
+            },
+            kind: mhub::CloudKind::Gif,
+            title: draft.title.clone(),
+            author: draft.author.clone(),
+            device: draft.device.clone(),
+            scene_name: draft.scene_name(),
+            preview: vec![[255, 0, 0], [0, 222, 176]],
+            fingerprint: None,
+            frames: 2,
+            duration_ms: 100,
+            available: true,
+            decode_error: None,
+            draft: Some(draft),
+        };
+        app.update(cx, |app, _cx| {
+            app.page = Page::Cloud;
+            app.cloud.kind = mhub::CloudKind::Gif;
+            app.cloud.cards = vec![card];
+            app.cloud.total = 1;
+            app.cloud.page = 1;
+            app.cloud.attempted = true;
+            app.cloud.loading = false;
+            app.cloud.error = None;
+            app.cloud.loaded_at = Some(Instant::now());
+            app.cloud.thumb_epoch = Instant::now();
+            app.cloud.thumb_ticks = 0;
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let thumb = cx.debug_bounds("cloud-thumb-424242").expect("Field75 缩略预览");
+        assert!((231.0..=233.0).contains(&thumb.size.width.as_f32()), "缩略宽 {:?}", thumb.size.width);
+        assert!((98.0..=100.0).contains(&thumb.size.height.as_f32()), "缩略高 {:?}", thumb.size.height);
+        assert!(cx.debug_bounds("cloud-preview-424242").is_some());
+        assert!(cx.debug_bounds("cloud-import-424242").is_some());
+        assert!(cx.debug_bounds("cloud-favorite-424242").is_some());
+
+        // GPUI 测试时钟：进入动态视图后，定时任务推进节拍（120ms 一次）并触发重绘。
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        let first = app.read_with(cx, |app, _| app.cloud.thumb_ticks);
+        assert!(first >= 1, "云端 GIF 页应启动缩略时钟，ticks={first}");
+        cx.executor().advance_clock(Duration::from_millis(260));
+        cx.run_until_parked();
+        let second = app.read_with(cx, |app, _| app.cloud.thumb_ticks);
+        assert!(second >= first + 2, "120ms 节拍应继续：{first} → {second}");
+
+        // 离开云端页后不再刷新缩略；GIF 预览对象仍留在列表中供返回。
+        app.update(cx, |app, _cx| app.page = Page::Effects);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(700));
+        cx.run_until_parked();
+        let paused = app.read_with(cx, |app, _| app.cloud.thumb_ticks);
+        assert_eq!(paused, second, "不在云端页时缩略时钟不得重绘");
+        assert!(!app.read_with(cx, |app, _| app.cloud_thumbnails_active()));
+    }
+
+    /// 关于/更新页：第五分区可导航；可用、下载、就绪各状态都画出正确主按钮；
+    /// 后台事件只按当前请求 seq 更新状态；打开关于页不改变灯效。
+    #[gpui::test]
+    fn about_page_shows_update_states_and_polls_events(cx: &mut TestAppContext) {
+        cx.update(|cx| gpui_kit::base::init(cx));
+        let (app, cx) = cx.add_window_view(|window, cx| Field75App::new(window, cx));
+        cx.run_until_parked();
+        let original_effect = app.read_with(cx, |app, _| app.hub.state().effect);
+        let release = updater::ReleaseInfo {
+            tag: "v0.2.0".into(),
+            version: semver::Version::new(0, 2, 0),
+            title: "Field75 HE Console v0.2.0".into(),
+            notes: "## 更新\n- 云端缩略预览\n- 关于与自动更新".into(),
+            release_url: format!("{}/tag/v0.2.0", updater::RELEASES_URL),
+            published_at: "2026-12-27T00:00:00Z".into(),
+            install: Some(updater::InstallAsset {
+                name: "Field75HE.exe".into(),
+                url: format!("{}/download/v0.2.0/Field75HE.exe", updater::RELEASES_URL),
+                size: 53_093_376,
+                sha256: "ab".repeat(32),
+            }),
+        };
+        app.update(cx, |app, cx| {
+            // 测试不访问外网：标记已检查，直接切页并注入 Release 状态。
+            app.about.attempted = true;
+            app.switch_page(Page::About, cx);
+            app.about.state = UpdateUiState::Available { release: release.clone() };
+            app.about.last_release = Some(release.clone());
+        });
+        cx.run_until_parked();
+        assert_eq!(app.read_with(cx, |app, _| app.page), Page::About);
+        assert_eq!(app.read_with(cx, |app, _| app.hub.state().effect), original_effect);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("page-05").is_some(), "侧栏应有「05 关于」");
+        let page = cx.debug_bounds("about-page").expect("关于页应渲染");
+        assert!(page.size.width > px(1000.) && page.size.height > px(500.));
+        assert!(cx.debug_bounds("about-download-update").is_some(), "有更新应显示下载主按钮");
+        assert!(cx.debug_bounds("about-open-releases").is_some());
+        assert!(cx.debug_bounds("about-link-repo").is_some());
+        assert!(cx.debug_bounds("about-link-releases").is_some());
+        assert!(cx.debug_bounds("about-link-issues").is_some());
+
+        // 下载进度 + 完成事件：seq 匹配时 Progress 写进度，Downloaded 进入 Ready 并记录真实字节数。
+        let (tx, rx) = mpsc::channel();
+        app.update(cx, |app, _cx| {
+            app.about.seq = 7;
+            app.about.rx = Some(rx);
+            app.about.state = UpdateUiState::Downloading {
+                release: release.clone(),
+                got: 0,
+                total: 53_093_376,
+            };
+        });
+        tx.send(AboutEvent::Progress { seq: 7, got: 12_345_678, total: 53_093_376 }).unwrap();
+        app.update(cx, |app, _cx| app.about_poll());
+        assert!(app.read_with(cx, |app, _| matches!(
+            &app.about.state,
+            UpdateUiState::Downloading { got: 12_345_678, total: 53_093_376, .. }
+        )));
+        // 完成后进入 Ready，记录实际文件字节数（Feed 备用通道初始 size=0 时预览也能显示大小）。
+        tx.send(AboutEvent::Downloaded {
+            seq: 7,
+            result: Ok((PathBuf::from("target").join("mock-Field75HE.exe.update"), "ab".repeat(32), 53_093_376)),
+        })
+        .unwrap();
+        app.update(cx, |app, _cx| app.about_poll());
+        let (staged, bytes) = app.read_with(cx, |app, _| match &app.about.state {
+            UpdateUiState::Ready { staged, bytes, .. } => (staged.clone(), *bytes),
+            _ => panic!("Downloaded 事件后应进入 Ready"),
+        });
+        assert_eq!(staged.file_name().unwrap().to_string_lossy(), "mock-Field75HE.exe.update");
+        assert_eq!(bytes, 53_093_376);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("about-install-update").is_some(), "Ready 应显示重启安装按钮");
+        assert!(cx.debug_bounds("about-download-update").is_none());
+
+        // 过期 seq 的检查结果不能覆盖当前状态；错误态能展示重试。
+        let (stale_tx, stale_rx) = mpsc::channel();
+        app.update(cx, |app, _cx| app.about.rx = Some(stale_rx));
+        stale_tx
+            .send(AboutEvent::Checked {
+                seq: 6,
+                result: Err("stale".into()),
+            })
+            .unwrap();
+        app.update(cx, |app, _cx| app.about_poll());
+        assert!(matches!(app.read_with(cx, |app, _| matches!(app.about.state, UpdateUiState::Ready { .. })), true));
+        app.update(cx, |app, _cx| {
+            app.about.state = UpdateUiState::Error { message: "离线测试".into() };
+            app.about.last_release = Some(release);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("about-download-update").is_some(), "下载失败后可直接重试");
+        assert!(cx.debug_bounds("about-check-update").is_some());
     }
 
     /// 自动切场景：绑定 exe → 自动应用；遍历绑定应用保留原始快照；离开恢复；手动改过则保留；关闭恢复。

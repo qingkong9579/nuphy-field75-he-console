@@ -15,7 +15,8 @@ NuPhy Field75 HE V2 的非官方 Windows 灯效控制台。**Rust + GPUI** 原�
 - **光影同步**：图片 / GIF 映射到 83 个灯位、主屏取色同步；CS2 / Dota2 / osu! / 三角洲行动等游戏事件叠层（默认关闭，只有启用后才采集）。
 - **任意取色器**：保留 16 个快选色板；新增 HSV 三滑条、RGB 三滑条、HEX / RGB 十进制文本输入，写入当前渐变端点、中心扩散调色槽或单色效果 / 手绘画笔。
 - **官方全局亮度 0–100**：全强度基准帧发给键盘，亮度由官方 `SetFunc (0x06)` 主灯状态字节控制；预览用 V112 实测增益表模拟真实输出；停止 / 交还时恢复进入输出前的官方亮度。
-- **本地场景与云端社区**：最多 6 个本地场景（`scenes.json`）；迈从公开社区静态 / GIF 灯光预设在线预览、导入（不登录、不修改 M HUB）。
+- **本地场景与云端社区**：最多 6 个本地场景（`scenes.json`）；迈从公开社区静态 / GIF 灯光预设在线预览、导入（不登录、不修改 M HUB）。社区卡片直接画 **Field75 HE V2 的完整 93 键实体缩略图**：83 个可编程灯位按转换后的当前帧逐键着色，G1–G8 / Vol- / ☀+ 保持无独立 RGB 的实物样式；GIF 灯效页签按转换后的各帧延迟轮播，离开云端页自动停止刷新。
+- **关于与应用更新（第 05 分区）**：显示当前语义版本、设备适配摘要、GitHub 源码 / Releases / Issues 入口；自动或手动检查最新稳定 Release，显示精简发布说明。更新包下载到程序旁的 `.update`，依次校验字节数、SHA-256 与 PE 头；用户确认后由隐藏安装助手在旧进程退出后替换 EXE、保留 `.old` 备份并重新启动。实时灯效输出中会先要求交还键盘；更新失败不改动旧版。
 - **真机颜色回读诊断**：`0xDE LedSyncUpload` 读回 273 B（91 逻辑灯位），校验每块回包的命令、地址、长度与校验和，可与已发送测试帧对照。
 
 ![RGB 滑条页签](../docs/screenshots/picker-rgb.png)
@@ -97,6 +98,7 @@ cargo test --manifest-path field75-gpui/Cargo.toml --features snapshot
   - `src/engine.rs`：渲染器、音频效果、调度、HID `0xDD`/`0xDE`、官方亮度字段、预览模拟。
   - `src/main.rs`：GPUI 界面、取色器、场景、云端页、诊断入口。
   - `src/color_picker.rs`：HSV ↔ RGB、HEX / 通道解析。
+  - `src/preset_preview.rs`：云端预设缩略图选帧（静态首帧 / GIF 逐帧延迟循环）与逐键配色。
   - `src/audio.rs` `media.rs` `screen.rs` `games.rs` `vision.rs` `mhub.rs` `model.rs`。
 - `probe/`：独立 Node + node-hid 只读 / 验证探针（`readback.mjs` 为颜色回读）。
 - `docs/`：架构与验收记录、固件 / 协议分析、截图。

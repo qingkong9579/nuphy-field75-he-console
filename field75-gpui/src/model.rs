@@ -37,6 +37,11 @@ pub struct Model {
 }
 
 impl Model {
+    /// 载入内置 Field75 HE V2 模型。
+    ///
+    /// 左侧 G1–G4 在原始 NuPhyIO 数据里边界略有漂移（G1/G2 x=-1.94，G3/G4 x=-1.90）。
+    /// `assets/layout-model.json` 把这四个实体宏键统一到同一列 x=-1.92（宽 1.02 不变），
+    /// 免得主键盘的逐键命中和云端缩略图出现参差的左列；其余坐标 / LED 映射保持原始数据。
     pub fn load() -> Self {
         let raw = include_str!("../assets/layout-model.json");
         let model: Model = serde_json::from_str(raw).expect("model.json is valid");
@@ -97,4 +102,30 @@ pub fn is_white_key(label: &str) -> bool {
 
 pub fn is_orange_key(label: &str) -> bool {
     matches!(label, "Esc" | "Enter" | "←" | "↑" | "↓" | "→")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn g1_to_g4_macro_keys_share_one_aligned_column() {
+        let model = Model::load();
+        let col: Vec<_> = model
+            .visible_keys()
+            .filter(|key| matches!(key.label.as_str(), "G1" | "G2" | "G3" | "G4"))
+            .collect();
+        assert_eq!(col.len(), 4, "应有四个可见的 G1–G4 物理宏键");
+        for key in &col {
+            assert_eq!(key.x, -1.92, "{} 应落在同一左边界", key.label);
+            assert_eq!(key.w, 1.02, "{} 宽度应一致", key.label);
+            assert_eq!(key.led, None, "{} 无独立可编程 RGB", key.label);
+        }
+        let mut ys: Vec<f32> = col.iter().map(|key| key.y).collect();
+        ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(ys.len(), 4);
+        for pair in ys.windows(2) {
+            assert!(pair[1] > pair[0], "G1 → G4 应自上而下顺序排列");
+        }
+    }
 }
