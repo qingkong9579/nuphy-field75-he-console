@@ -1,0 +1,24 @@
+# 公开仓库只收应用源码、探针、文档与验证记录。
+# 其余顶层目录是本地研究材料，不进入 Git。
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/CHANGELOG.md
+!/THIRD_PARTY_NOTICES.md
+!/docs/
+!/field75-gpui/
+!/probe/
+
+# 构建产物 / 依赖 / 运行缓存（任何层级）
+**/target/
+**/node_modules/
+**/__pycache__/
+*.pyc
+*.bak
+field75-onnx/
+mhub-cloud/
+
+# 本地场景、偏好和登录态
+scenes.json
+.refprofile*/

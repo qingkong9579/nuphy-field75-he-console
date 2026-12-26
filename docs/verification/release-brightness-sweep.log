@@ -1,0 +1,9 @@
+brightness[probe]: mode=1 进入前官方亮度=100；将验证 [0, 10, 25, 40, 50, 70, 100]，结束后恢复
+brightness[probe]: SetFunc=  0 → GetFunc=  0 · 预测增益=  0/256 · 回读最大=  0 · 264 通道不匹配=0 · 稳定=true(2 次)
+brightness[probe]: SetFunc= 10 → GetFunc= 10 · 预测增益= 32/256 · 回读最大= 31 · 264 通道不匹配=0 · 稳定=true(2 次)
+brightness[probe]: SetFunc= 25 → GetFunc= 25 · 预测增益= 56/256 · 回读最大= 55 · 264 通道不匹配=0 · 稳定=true(2 次)
+brightness[probe]: SetFunc= 40 → GetFunc= 40 · 预测增益= 86/256 · 回读最大= 85 · 264 通道不匹配=0 · 稳定=true(2 次)
+brightness[probe]: SetFunc= 50 → GetFunc= 50 · 预测增益=110/256 · 回读最大=109 · 264 通道不匹配=0 · 稳定=true(2 次)
+brightness[probe]: SetFunc= 70 → GetFunc= 70 · 预测增益=165/256 · 回读最大=164 · 264 通道不匹配=0 · 稳定=true(2 次)
+brightness[probe]: SetFunc=100 → GetFunc=100 · 预测增益=256/256 · 回读最大=255 · 264 通道不匹配=0 · 稳定=true(2 次)
+brightness[probe]: 已恢复并确认官方亮度=100（mode 1）

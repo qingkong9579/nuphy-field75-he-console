@@ -1,0 +1,32 @@
+{
+  "icons": {
+    "iconSize": 80,
+    "threshold": 0.83
+  },
+  "audio": {
+    "rareLoot": {
+      "enabled": true,
+      "modelPath": ":/game/deltaforce/model/rare_loot.onnx",
+      "threshold": 0.8,
+      "rearmThreshold": 0.4,
+      "cooldownSeconds": 0.5,
+      "inferenceThreads": 2,
+      "allowSpinning": false
+    },
+    "footstep": {
+      "enabled": false
+    }
+  },
+  "cooldowns": {
+    "safeUnlockedSeconds": 10,
+    "extractionSucceededSeconds": 10
+  },
+  "effects": {
+    "knockdown": "gif://common/knockdown.gif",
+    "kill": "gif://common/kill.gif",
+    "headshotKill": "gif://common/headshot.gif",
+    "safeUnlocked": "gif://deltaforce/safe_unlocked.gif",
+    "extractionSucceeded": "gif://deltaforce/extraction_succeeded.gif",
+    "rareLoot": "gif://common/roshan_kill.gif"
+  }
+}

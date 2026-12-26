@@ -1,0 +1,18 @@
+{
+  "source": "mythic/spectral_cnn_candidate/native_context_20261120_reviewed_neg/detector.onnx",
+  "sha256": "faf09f95c6b3e31da11b53567260a5216e60d501367c1a886f75e883b6d00d53",
+  "keras_sha256": "77f777a5076c7390ae4920d6b5d6b02e41c6fcacdced466f9cd151df23fdae68",
+  "export_passed": true,
+  "training_complete": true,
+  "conversion_max_absolute_error": 1.7881393432617188e-06,
+  "sample_rate": 16000,
+  "input": "waveform: float32 [1,32000]",
+  "output": "scores: float32 [1,1]",
+  "stereo_mix": "(L+R)/sqrt(2)",
+  "window_seconds": 2,
+  "hop_seconds": 0.1,
+  "threshold": 0.8,
+  "rearm_threshold": 0.4,
+  "cooldown_seconds": 0.5,
+  "semantics": "Shared gold/red rare loot cue; does not distinguish gold from red"
+}

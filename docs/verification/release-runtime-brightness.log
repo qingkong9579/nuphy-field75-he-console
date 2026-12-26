@@ -1,0 +1,9 @@
+runtime[brightness]: 进入前 mode=1 brightness=100
+[hid] hardware brightness before control: mode=1 brightness=100
+[hid] connected
+[hid] hardware brightness=70 (mode 1)
+[hid] hardware brightness=33 (mode 1)
+runtime[brightness]: 70% → 33% 状态已提交，frames=7，正在交还…
+[hid] restored hardware brightness=100 (mode 1)
+[hid] released
+runtime[brightness]: 交还后 mode=1 brightness=100（进入前 1/100）

@@ -1,0 +1,1 @@
+brightness[read]: 当前工作模式=1，官方全局亮度=100（0–100，GetBase 0x04 + GetFunc 0x05）
