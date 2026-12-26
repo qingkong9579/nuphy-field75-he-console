@@ -2626,6 +2626,8 @@ mod tests {
             active: true,
             music_active: true,
             source: AudioSource::Demo,
+            brightness: 0.0,
+            flatness: 0.0,
         };
 
         // 律动频谱：同一帧里最左的灯偏红、最右的灯偏蓝（红→蓝横向渐变）。
@@ -2886,6 +2888,8 @@ mod tests {
             active: true,
             music_active: true,
             source: AudioSource::Demo,
+            brightness: 0.0,
+            flatness: 0.0,
         };
         let m = MusicMotion::from_audio(&st, &audio, 0.30);
         assert_eq!(m.speed_factor, 2.0);
@@ -2939,6 +2943,8 @@ mod tests {
             active: true,
             music_active: true,
             source: AudioSource::Demo,
+            brightness: 0.0,
+            flatness: 0.0,
         };
         let low = render_frame(&st, &make_audio(0.08), 0.4, &positions);
         let high = render_frame(&st, &make_audio(0.95), 0.4, &positions);
@@ -2985,6 +2991,8 @@ mod tests {
             active: true,
             music_active: true,
             source: AudioSource::Demo,
+            brightness: 0.0,
+            flatness: 0.0,
         };
         let low = render_frame_state(
             &st,
@@ -3023,6 +3031,8 @@ mod tests {
             active: true,
             music_active: true,
             source: AudioSource::Demo,
+            brightness: 0.0,
+            flatness: 0.0,
         };
         let sum = |f: &[[u8; 3]; 88]| f.iter().map(|c| c[0] as u64 + c[1] as u64 + c[2] as u64).sum::<u64>();
         for kind in [EffectKind::Spotlights, EffectKind::NeonMatrix] {
@@ -3057,6 +3067,8 @@ mod tests {
             active: true,
             music_active: true,
             source: AudioSource::Demo,
+            brightness: 0.0,
+            flatness: 0.0,
         };
         let lit_count = |f: &[[u8; 3]; 88]| {
             positions
@@ -3120,6 +3132,8 @@ mod tests {
             active: true,
             music_active: true,
             source: AudioSource::Demo,
+            brightness: 0.0,
+            flatness: 0.0,
         };
         let sum = |f: &[[u8; 3]; 88]| {
             f.iter().map(|c| c[0] as u64 + c[1] as u64 + c[2] as u64).sum::<u64>()
@@ -3293,6 +3307,8 @@ fn demo_audio_frame(sec: f32) -> AudioFrame {
         active: true,
         music_active: true,
         source: AudioSource::Demo,
+        brightness: 0.0,
+        flatness: 0.0,
     }
 }
 

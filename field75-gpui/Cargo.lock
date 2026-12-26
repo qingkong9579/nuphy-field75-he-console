@@ -1873,7 +1873,7 @@ dependencies = [
 
 [[package]]
 name = "field75-gpui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "cpal",
@@ -1889,6 +1889,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
+ "url",
  "windows-sys 0.61.2",
 ]
 

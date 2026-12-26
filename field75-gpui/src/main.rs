@@ -4,6 +4,7 @@ extern crate gpui_kit as gpui;
 
 mod audio;
 mod color_picker;
+mod creative;
 mod engine;
 mod games;
 mod game_audio;
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     canvas, deferred, div, img, point, px, relative, rgb, size, Bounds, Context, Div, DragMoveEvent, Empty,
-    Entity, Focusable, FontWeight, Image, ImageFormat, InteractiveElement, MouseButton, MouseDownEvent,
+    Entity, Focusable, FontWeight, Image, ImageFormat, InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent,
     PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, Subscription, Task, TitlebarOptions, Window, WindowBounds,
     WindowControlArea, WindowOptions,
@@ -250,17 +251,19 @@ enum Page {
     Sync,
     Cloud,
     About,
+    Create,
 }
 
 impl Page {
-    const ALL: [Page; 5] = [Page::Effects, Page::Music, Page::Sync, Page::Cloud, Page::About];
+    const ALL: [Page; 6] = [Page::Effects, Page::Music, Page::Sync, Page::Cloud, Page::Create, Page::About];
     fn num(self) -> &'static str {
         match self {
             Page::Effects => "01",
             Page::Music => "02",
             Page::Sync => "03",
             Page::Cloud => "04",
-            Page::About => "05",
+            Page::Create => "05",
+            Page::About => "06",
         }
     }
     fn title(self) -> &'static str {
@@ -270,6 +273,7 @@ impl Page {
             Page::Sync => "光影同步",
             Page::Cloud => "云端社区",
             Page::About => "关于",
+            Page::Create => "灵感工坊",
         }
     }
     fn tag(self) -> &'static str {
@@ -279,6 +283,7 @@ impl Page {
             Page::Sync => "SYNC",
             Page::Cloud => "CLOUD",
             Page::About => "ABOUT",
+            Page::Create => "CREATE",
         }
     }
 }
@@ -583,6 +588,163 @@ impl AboutUi {
     }
 }
 
+/// 灵感工坊：文字生成、云端种子变奏、按音乐质感选方案。慢操作在后台线程跑。
+struct CreativeUi {
+    mode: creative::CreativeMode,
+    seed: u64,
+    output: Option<creative::GeneratedPreset>,
+    notice: Option<String>,
+    rx: Option<Receiver<(u64, creative::GeneratedPreset, Option<String>)>>,
+    seq: u64,
+    /// 音乐推荐的 150 帧稳定滑窗；按约 30 Hz 采样，不随 60fps 重绘重复灌入。
+    advisor: creative::AudioAdvisor,
+    advisor_last_sample: Option<Instant>,
+}
+impl CreativeUi {
+    fn new() -> Self {
+        Self {
+            mode: creative::CreativeMode::Static,
+            seed: 0x51f7_0200,
+            output: None,
+            notice: None,
+            rx: None,
+            seq: 0,
+            advisor: creative::AudioAdvisor::new(),
+            advisor_last_sample: None,
+        }
+    }
+    fn is_busy(&self) -> bool { self.rx.is_some() }
+    fn observe_audio(&mut self, audio: &audio::AudioFrame) {
+        if !audio.active || !audio.music_active {
+            self.advisor.reset();
+            self.advisor_last_sample = None;
+            return;
+        }
+        let now = Instant::now();
+        if self.advisor_last_sample.is_some_and(|last| now.duration_since(last) < Duration::from_millis(32)) {
+            return;
+        }
+        self.advisor_last_sample = Some(now);
+        self.advisor.observe(audio);
+    }
+}
+
+/// 界面管理的 AI 服务配置：非秘密字段在 ai-settings.json，API Key 用当前 Windows 用户 DPAPI 加密。
+struct AiUi {
+    provider: String,
+    protocol: creative::AiProtocol,
+    base_url: String,
+    model: String,
+    models: Vec<String>,
+    models_open: bool,
+    /// 仅在进程内存 / DPAPI 密文中存在，不参与序列化。
+    api_key: String,
+    key_provider: String,
+    saved: bool,
+    using_env: bool,
+    /// 当前真正生效的 AI 配置：仅来自已保存设置或环境变量，草稿输入不会进入这里。
+    effective: Option<creative::AiConfig>,
+    effective_provider: String,
+    expanded: bool,
+    notice: Option<String>,
+    notice_error: bool,
+    rx: Option<Receiver<(u64, Result<Vec<String>, String>)>>,
+    seq: u64,
+    settings_path: PathBuf,
+    key_path: PathBuf,
+}
+impl AiUi {
+    fn load(settings_path: PathBuf, key_path: PathBuf) -> Self {
+        let mut ui = Self {
+            provider: "deepseek".into(), protocol: creative::AiProtocol::OpenAi,
+            base_url: "https://api.deepseek.com/v1".into(), model: "deepseek-chat".into(),
+            models: Vec::new(), models_open: false, api_key: String::new(), key_provider: String::new(), saved: false, using_env: false,
+            effective: None, effective_provider: String::new(), expanded: false,
+            notice: None, notice_error: false, rx: None, seq: 0, settings_path, key_path,
+        };
+        if let Ok(raw) = std::fs::read_to_string(&ui.settings_path) {
+            if let Ok(stored) = serde_json::from_str::<creative::AiStoredSettings>(&raw) {
+                if let Some(preset) = creative::AI_PROVIDERS.iter().find(|p| p.id == stored.provider) {
+                    ui.provider = stored.provider;
+                    ui.protocol = stored.protocol;
+                    ui.base_url = if stored.base_url.trim().is_empty() { preset.base_url.into() } else { stored.base_url };
+                    ui.model = stored.model;
+                    ui.models = stored.models;
+                    ui.saved = true;
+                }
+            }
+        }
+        if ui.saved {
+            if let Ok(cipher) = std::fs::read_to_string(&ui.key_path) {
+                match creative::unprotect_secret(cipher.trim()) {
+                    Ok(key) => { ui.api_key = key; ui.key_provider = ui.provider.clone(); }
+                    Err(e) => { ui.notice = Some(format!("已保存的密钥无法解密（换机或用户变化）：{e}；请重新输入")); ui.notice_error = true; }
+                }
+            }
+            let preset = creative::provider_preset(&ui.provider);
+            if ui.api_key.is_empty() && !preset.key_optional {
+                ui.saved = false;
+                if creative::AiConfig::from_env().is_none() {
+                    ui.notice = Some("已保存的 AI 配置缺少密钥（可能换机 / 换了 Windows 用户），请重新输入 API Key".into());
+                    ui.notice_error = true;
+                }
+            } else {
+                let cfg = creative::AiConfig {
+                    api_key: ui.api_key.clone(),
+                    base_url: ui.base_url.clone(),
+                    model: ui.model.clone(),
+                    protocol: ui.protocol,
+                };
+                match cfg.validate_base() {
+                    Ok(()) => {
+                        ui.effective_provider = ui.provider.clone();
+                        ui.effective = Some(cfg);
+                    }
+                    Err(e) => {
+                        ui.saved = false;
+                        ui.notice = Some(format!("已保存的 AI 配置无效：{e}；请检查 Base URL 后重新保存"));
+                        ui.notice_error = true;
+                    }
+                }
+            }
+        }
+        // 没有界面保存配置时，兼容原环境变量方式。
+        if !ui.saved {
+            if let Ok(id) = std::env::var("FIELD75_AI_PROVIDER") {
+                if let Some(p) = creative::AI_PROVIDERS.iter().find(|p| p.id == id.trim()) {
+                    ui.provider = p.id.into();
+                    ui.protocol = p.protocol;
+                    ui.base_url = p.base_url.into();
+                    ui.model = p.default_model.into();
+                }
+            }
+            if let Some(env) = creative::AiConfig::from_env() {
+                ui.provider = "custom".into();
+                ui.protocol = env.protocol;
+                ui.base_url = env.base_url.clone();
+                ui.model = env.model.clone();
+                ui.expanded = false;
+                match env.validate_base() {
+                    Ok(()) => {
+                        ui.effective = Some(env);
+                        ui.effective_provider = "custom".into();
+                        ui.using_env = true;
+                        ui.notice = None;
+                        ui.notice_error = false;
+                    }
+                    Err(e) => {
+                        ui.notice = Some(format!("环境变量 AI 配置无效：{e}"));
+                        ui.notice_error = true;
+                    }
+                }
+            }
+        }
+        ui
+    }
+    fn is_busy(&self) -> bool { self.rx.is_some() }
+    fn effective(&self) -> Option<&creative::AiConfig> { self.effective.as_ref() }
+}
+
 /// 自动切场景前的现场快照；离开绑定应用且用户没有手动改灯时恢复。
 struct AutoRestoreSnapshot {
     state: LightState,
@@ -656,8 +818,17 @@ struct Field75App {
     page: Page,
     /// 迈从公开云端社区浏览器（第四页）。
     cloud: CloudUi,
-    /// 关于 / 应用更新（第五页）。
+    /// 关于 / 应用更新（第六页，固定在左侧菜单最下方）。
     about: AboutUi,
+    /// 灵感工坊（第五页）：文字配方、云端衍生、音乐质感推荐。
+    creative: CreativeUi,
+    creative_prompt: Entity<InputState>,
+    _creative_prompt_sub: Subscription,
+    ai: AiUi,
+    ai_key_input: Entity<InputState>,
+    ai_base_input: Entity<InputState>,
+    ai_model_input: Entity<InputState>,
+    _ai_model_sub: Subscription,
     /// gpui-base 单行输入框（社区搜索）。
     cloud_search: Entity<InputState>,
     _cloud_search_sub: Subscription,
@@ -697,6 +868,7 @@ impl Field75App {
         let mut want_game_page = false;
         let mut want_cloud_page = std::env::var("FIELD75_CLOUD_PAGE").is_ok();
         let mut want_about_page = std::env::var("FIELD75_ABOUT_PAGE").is_ok();
+        let mut want_create_page = std::env::var("FIELD75_CREATE_PAGE").is_ok();
         if let Ok(id) = std::env::var("FIELD75_EFFECT") {
             if id == "game" {
                 want_game_page = true;
@@ -704,6 +876,8 @@ impl Field75App {
                 want_cloud_page = true;
             } else if id == "about" {
                 want_about_page = true;
+            } else if id == "create" {
+                want_create_page = true;
             } else {
                 let kind = match id.as_str() {
                     "solid" => EffectKind::Solid,
@@ -794,6 +968,8 @@ impl Field75App {
         let init_effect = hub.state.lock().unwrap().effect;
         let (page, sync_mode) = if want_game_page {
             (Page::Sync, SyncMode::Game)
+        } else if want_create_page {
+            (Page::Create, SyncMode::Screen)
         } else if want_cloud_page {
             (Page::Cloud, SyncMode::Screen)
         } else if want_about_page {
@@ -836,6 +1012,48 @@ impl Field75App {
                     cx.notify();
                 }
                 TextInputEvent::Focus => {}
+            }
+        });
+        let creative_prompt = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如：深海荧光蓝到薄荷青，像极光流动，少量星点闪烁…")
+                .clean_on_escape()
+        });
+        let _creative_prompt_sub = cx.subscribe(&creative_prompt, |this, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::PressEnter { .. }) {
+                this.creative_generate(cx);
+            }
+            cx.notify();
+        });
+        let ai = AiUi::load(scene_path.with_file_name("ai-settings.json"), scene_path.with_file_name("ai-key.dpapi"));
+        let ai_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("粘贴 API Key（保存后不回显）")
+                .clean_on_escape()
+        });
+        let ai_base_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("https://api.example.com/v1").clean_on_escape()
+        });
+        ai_base_input.update(cx, |input, cx| input.set_value(ai.base_url.clone(), window, cx));
+        let ai_model_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("模型名 / 输入关键词筛选")
+        });
+        ai_model_input.update(cx, |input, cx| input.set_value(ai.model.clone(), window, cx));
+        let _ai_model_sub = cx.subscribe(&ai_model_input, |this, _, event: &TextInputEvent, cx| {
+            match event {
+                TextInputEvent::Change => {
+                    this.ai.model = this.ai_model_input.read(cx).value().trim().to_string();
+                    if !this.ai.models.is_empty() { this.ai.models_open = true; }
+                    cx.notify();
+                }
+                TextInputEvent::Focus => {
+                    if !this.ai.models.is_empty() { this.ai.models_open = true; cx.notify(); }
+                }
+                TextInputEvent::Blur => {
+                    if this.ai.models_open { this.ai.models_open = false; cx.notify(); }
+                }
+                _ => {}
             }
         });
         let color_hex_input = cx.new(|cx| {
@@ -947,6 +1165,14 @@ impl Field75App {
             page,
             cloud,
             about: AboutUi::new(),
+            creative: CreativeUi::new(),
+            creative_prompt,
+            _creative_prompt_sub,
+            ai,
+            ai_key_input,
+            ai_base_input,
+            ai_model_input,
+            _ai_model_sub,
             cloud_search,
             _cloud_search_sub,
             foreground,
@@ -967,6 +1193,30 @@ impl Field75App {
             ui_grace_until: Instant::now() + Duration::from_secs(2),
             _cloud_thumb_task: None,
         };
+        // 诊断 / 截图：可预填描述，并可选择立即本地生成一次（不绕过正式按钮的本地生成路径）。
+        if let Ok(prompt) = std::env::var("FIELD75_CREATE_PROMPT") {
+            let mode = if std::env::var("FIELD75_CREATE_MODE").ok().as_deref() == Some("animation") {
+                creative::CreativeMode::Animation
+            } else {
+                creative::CreativeMode::Static
+            };
+            app.creative.mode = mode;
+            app.creative_prompt.update(cx, |input, cx| input.set_value(prompt.clone(), window, cx));
+            if std::env::var("FIELD75_CREATE_GENERATE").ok().as_deref() == Some("1") {
+                app.creative.seed = app.creative.seed.wrapping_add(1);
+                app.creative.output = Some(creative::generate_local(&prompt, mode, app.creative.seed, &app.model));
+                if std::env::var("FIELD75_CREATE_APPLY").ok().as_deref() == Some("1") {
+                    app.creative_apply(cx);
+                }
+            }
+        }
+        if app.page == Page::Create && !app.cloud.attempted {
+            app.cloud_request(true);
+        }
+        if std::env::var("FIELD75_AI_OPEN_SETTINGS").ok().as_deref() == Some("1") {
+            app.ai.expanded = true;
+            app.ai_fetch_models(cx);
+        }
         // 仅用于云端 GIF 缩略轮播的轻量时钟：不像整页 60fps 重绘，约 8fps 更新小预览；
         // 不在云端页 / 非动态卡片时降为每 350ms 只检查一次，不触发重绘。
         app._cloud_thumb_task = Some(cx.spawn(async move |this, cx| loop {
@@ -1574,6 +1824,14 @@ impl Field75App {
                 self.open_picker = None;
                 if !self.about.attempted {
                     self.about_request_check(cx);
+                }
+            }
+            Page::Create => {
+                // 灵感工坊只准备素材，不擅自改当前灯效；没有云端种子时按需加载第一页。
+                self.page = Page::Create;
+                self.open_picker = None;
+                if !self.cloud.attempted && !self.cloud.loading {
+                    self.cloud_request(true);
                 }
             }
         }
@@ -2605,6 +2863,17 @@ impl Field75App {
         }
     }
 
+    /// 清空搜索词并退出收藏视图，重新载入当前型号 / 类目的完整公开列表。
+    fn cloud_reload_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cloud_search.update(cx, |state, cx| state.set_value("", window, cx));
+        self.cloud.keyword.clear();
+        self.cloud.pending_keyword = None;
+        self.cloud.search_deadline = None;
+        self.cloud.favorites_only = false;
+        self.cloud_request(true);
+        cx.notify();
+    }
+
     fn cloud_favorite_matches(favorite: &mhub::CloudFavorite, keyword: &str) -> bool {
         let needle = keyword.trim().to_lowercase();
         if needle.is_empty() {
@@ -2874,7 +3143,8 @@ impl Field75App {
     }
 
     /// 把 Draft 应用到当前灯效状态（预览 / 导入共用）：不写 HID 以外的东西，不改场景列表。
-    fn cloud_apply_draft_state(&mut self, draft: &mhub::Draft, gif_path: Option<&Path>) -> Result<(), String> {
+    /// `keep_brightness = true` 时保留用户当前全局亮度（灵感工坊应用结果使用）。
+    fn cloud_apply_draft_state(&mut self, draft: &mhub::Draft, gif_path: Option<&Path>, keep_brightness: bool) -> Result<(), String> {
         match draft.kind {
             mhub::CloudKind::Still => {
                 let colors = draft.frames.first().ok_or("预设没有帧")?.clone();
@@ -2882,7 +3152,7 @@ impl Field75App {
                     let mut st = self.hub.state.lock().unwrap();
                     st.effect = EffectKind::Paint;
                     st.custom = colors;
-                    st.brightness = 100;
+                    if !keep_brightness { st.brightness = 100; }
                     st.rate = 40;
                     st.speed = 1.0;
                     st.media = None;
@@ -2906,7 +3176,7 @@ impl Field75App {
                     st.effect = EffectKind::Image;
                     st.media = Some(Arc::new(asset));
                     st.media_name = name;
-                    st.brightness = 100;
+                    if !keep_brightness { st.brightness = 100; }
                     st.speed = 1.0;
                     st.rate = 60;
                     st.scale = 1.0;
@@ -2945,7 +3215,7 @@ impl Field75App {
         } else {
             None
         };
-        if let Err(e) = self.cloud_apply_draft_state(&draft, gif_path.as_deref()) {
+        if let Err(e) = self.cloud_apply_draft_state(&draft, gif_path.as_deref(), false) {
             self.toast = Some((format!("无法预览：{e}"), Instant::now()));
             return;
         }
@@ -3002,7 +3272,7 @@ impl Field75App {
             return;
         }
         self.scenes = candidate;
-        let state_result = self.cloud_apply_draft_state(&draft, gif_path.as_deref());
+        let state_result = self.cloud_apply_draft_state(&draft, gif_path.as_deref(), false);
         let title = truncate(&draft.title, 16);
         let author = truncate(&draft.author, 12);
         let cloud_id = draft.id;
@@ -3269,6 +3539,7 @@ impl Field75App {
             Page::Sync => ("同步模式", "MODES"),
             Page::Cloud => ("数据源", "PUBLIC FEED"),
             Page::About => ("应用信息", "BUILD / UPDATES"),
+            Page::Create => ("创作状态", "STUDIO"),
         };
         let mut list = div().flex().flex_col().gap(px(1.));
         match self.page {
@@ -3544,6 +3815,27 @@ impl Field75App {
                         .text_size(px(8.5))
                         .text_color(c(FAINT))
                         .child("只连接 GitHub 公开 Release · 不上传场景 / 键盘数据"),
+                );
+            }
+            Page::Create => {
+                let ai = self.ai.effective().is_some();
+                let audio_on = self.hub.audio.snapshot().active;
+                for (label, value, color) in [
+                    ("生成脑", if ai { "AI 编导 · BYOK".to_string() } else { "本地灵感引擎".to_string() }, if ai { 0x4f7dff } else { MINT }),
+                    ("目标", self.creative.mode.label().to_string(), INK_SOFT),
+                    ("音乐画像", if audio_on { "正在分析" } else { "未采集" }.to_string(), if audio_on { MINT } else { FAINT }),
+                    ("云端种子", format!("{} 条已载入", self.cloud.cards.len()), INK_SOFT),
+                ] {
+                    list = list.child(
+                        div().flex().items_center().justify_between().h(px(32.)).px(px(8.)).rounded(px(3.))
+                            .bg(c(0xffffff)).border_1().border_color(c(LINE2)).mb(px(4.))
+                            .child(mono(label, 9., MUTED))
+                            .child(mono(value, 8.5, color).font_weight(FontWeight::SEMIBOLD)),
+                    );
+                }
+                list = list.child(
+                    div().mt(px(8.)).px(px(8.)).text_size(px(8.5)).text_color(c(FAINT))
+                        .child("在界面选常用 AI、填 Key、拉取可用模型并保存；密钥 DPAPI 加密。AI 只返回配方，不执行代码；未配置时用本地灵感引擎，结果确认后才应用。"),
                 );
             }
         }
@@ -5782,6 +6074,395 @@ impl Field75App {
     // 第四页：迈从公开云端社区
     // ------------------------------------------------------------------
 
+    // ------------------------------------------------------------------
+    // 05 灵感工坊：生成 / 变奏 / 音乐质感推荐
+    // ------------------------------------------------------------------
+
+    /// 表单里的草稿配置：用于「获取可用模型」与保存，不代表已经生效。
+    fn ai_draft_config(&self, cx: &Context<Self>, require_model: bool) -> Option<creative::AiConfig> {
+        let typed_key = self.ai_key_input.read(cx).value().trim().to_string();
+        let base_url = self.ai_base_input.read(cx).value().trim().trim_end_matches('/').to_string();
+        let model = self.ai_model_input.read(cx).value().trim().to_string();
+        let key = if !typed_key.is_empty() {
+            typed_key
+        } else if self.ai.key_provider == self.ai.provider {
+            self.ai.api_key.clone()
+        } else if self.ai.using_env {
+            creative::AiConfig::from_env().map(|c| c.api_key).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let preset = creative::provider_preset(&self.ai.provider);
+        if key.is_empty() && !preset.key_optional { return None; }
+        if base_url.is_empty() || (require_model && model.is_empty()) { return None; }
+        Some(creative::AiConfig { api_key: key, base_url, model, protocol: self.ai.protocol })
+    }
+
+    fn ai_poll(&mut self) {
+        let Some(rx) = self.ai.rx.as_ref() else { return };
+        match rx.try_recv() {
+            Ok((seq, result)) => {
+                if seq != self.ai.seq { return; }
+                self.ai.rx = None;
+                match result {
+                    Ok(models) => {
+                        let n = models.len();
+                        self.ai.models = models;
+                        self.ai.models_open = true;
+                        self.ai.notice = Some(format!("已获取 {n} 个可用模型；点选模型后再保存配置"));
+                        self.ai.notice_error = false;
+                    }
+                    Err(e) => {
+                        self.ai.notice = Some(format!("获取模型失败：{e}"));
+                        self.ai.notice_error = true;
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.ai.rx = None;
+                self.ai.notice = Some("获取模型线程意外退出，请重试".into());
+                self.ai.notice_error = true;
+            }
+        }
+    }
+
+    fn ai_select_provider(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let preset = creative::provider_preset(id);
+        self.ai.seq = self.ai.seq.wrapping_add(1);
+        self.ai.rx = None;
+        self.ai.provider = preset.id.into();
+        self.ai.protocol = preset.protocol;
+        self.ai.base_url = preset.base_url.into();
+        self.ai.model = preset.default_model.into();
+        self.ai.models.clear();
+        self.ai.models_open = false;
+        self.ai.using_env = false;
+        self.ai.saved = false;
+        self.ai.expanded = true;
+        self.ai.notice = Some(if self.ai.effective.is_some() {
+            format!("已选 {} · {}；当前生效配置保持不变，保存后才会替换", preset.name, preset.hint)
+        } else {
+            format!("已选 {} · {}；填 Key 后点「获取模型」，保存后生效", preset.name, preset.hint)
+        });
+        self.ai.notice_error = false;
+        self.ai_base_input.update(cx, |input, cx| input.set_value(preset.base_url, window, cx));
+        self.ai_model_input.update(cx, |input, cx| input.set_value(preset.default_model, window, cx));
+        self.ai_key_input.update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn ai_fetch_models(&mut self, cx: &mut Context<Self>) {
+        if self.ai.is_busy() { return; }
+        let Some(cfg) = self.ai_draft_config(cx, false) else {
+            self.ai.notice = Some("请先填写 API Key 与 Base URL；本机 Ollama / 自定义服务可免 Key，模型名可稍后再选".into());
+            self.ai.notice_error = true;
+            cx.notify();
+            return;
+        };
+        if let Err(e) = cfg.validate_base() {
+            self.ai.notice = Some(e); self.ai.notice_error = true; cx.notify(); return;
+        }
+        self.ai.expanded = true;
+        self.ai.models_open = false;
+        self.ai.seq = self.ai.seq.wrapping_add(1);
+        let seq = self.ai.seq;
+        let (tx, rx) = mpsc::channel();
+        self.ai.rx = Some(rx);
+        self.ai.notice = Some(format!("正在向 {} 请求 /models …", creative::provider_preset(&self.ai.provider).name));
+        self.ai.notice_error = false;
+        let spawned = std::thread::Builder::new().name("ai-models".into()).spawn(move || {
+            let result = creative::fetch_models(&cfg);
+            let _ = tx.send((seq, result));
+        });
+        if let Err(e) = spawned {
+            self.ai.rx = None;
+            self.ai.notice = Some(format!("无法启动模型查询线程：{e}"));
+            self.ai.notice_error = true;
+        }
+        cx.notify();
+    }
+
+    fn ai_save_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed_key = self.ai_key_input.read(cx).value().trim().to_string();
+        let base_url = self.ai_base_input.read(cx).value().trim().trim_end_matches('/').to_string();
+        let model = self.ai_model_input.read(cx).value().trim().to_string();
+        let preset = creative::provider_preset(&self.ai.provider);
+        let key = if !typed_key.is_empty() {
+            typed_key
+        } else if self.ai.key_provider == self.ai.provider {
+            self.ai.api_key.clone()
+        } else if self.ai.using_env {
+            creative::AiConfig::from_env().map(|c| c.api_key).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if base_url.is_empty() || model.is_empty() {
+            self.ai.notice = Some("Base URL 与模型名不能为空".into()); self.ai.notice_error = true; cx.notify(); return;
+        }
+        if key.is_empty() && !preset.key_optional {
+            self.ai.notice = Some(format!("{} 需要 API Key；请粘贴后再保存", preset.name)); self.ai.notice_error = true; cx.notify(); return;
+        }
+        let cfg = creative::AiConfig { api_key: key.clone(), base_url: base_url.clone(), model: model.clone(), protocol: self.ai.protocol };
+        if let Err(e) = cfg.validate_base() {
+            self.ai.notice = Some(e); self.ai.notice_error = true; cx.notify(); return;
+        }
+        if !key.is_empty() && (self.ai.key_provider != self.ai.provider || self.ai.api_key != key || !self.ai.key_path.exists()) {
+            let cipher = match creative::protect_secret(&key) {
+                Ok(c) => c,
+                Err(e) => { self.ai.notice = Some(format!("API Key 加密保存失败：{e}")); self.ai.notice_error = true; cx.notify(); return; }
+            };
+            if let Err(e) = std::fs::write(&self.ai.key_path, cipher.as_bytes()) {
+                self.ai.notice = Some(format!("写入密钥文件失败：{e}")); self.ai.notice_error = true; cx.notify(); return;
+            }
+            self.ai.api_key = key;
+            self.ai.key_provider = self.ai.provider.clone();
+        } else if key.is_empty() {
+            let _ = std::fs::remove_file(&self.ai.key_path);
+            self.ai.api_key.clear();
+            self.ai.key_provider.clear();
+        }
+        let stored = creative::AiStoredSettings {
+            provider: self.ai.provider.clone(), protocol: self.ai.protocol,
+            base_url: base_url.clone(), model: model.clone(), models: self.ai.models.clone(),
+        };
+        match serde_json::to_string_pretty(&stored).map_err(|e| e.to_string()).and_then(|json| std::fs::write(&self.ai.settings_path, json).map_err(|e| e.to_string())) {
+            Ok(()) => {
+                self.ai.base_url = base_url; self.ai.model = model;
+                self.ai.saved = true;
+                self.ai.using_env = false;
+                self.ai.effective_provider = self.ai.provider.clone();
+                self.ai.effective = Some(cfg);
+                self.ai.models_open = false;
+                self.ai_key_input.update(cx, |input, cx| input.set_value("", window, cx));
+                self.ai.notice = Some(format!("已保存 {} 配置 · API Key {} · 现在可用「AI 生成 / AI 变奏」", preset.name, if self.ai.api_key.is_empty() { "无需密钥" } else { "由 Windows DPAPI 当前用户加密保存，不明文落盘" }));
+                self.ai.notice_error = false;
+                self.ai.expanded = false;
+            }
+            Err(e) => { self.ai.notice = Some(format!("写入 AI 配置失败：{e}")); self.ai.notice_error = true; }
+        }
+        cx.notify();
+    }
+
+    fn ai_clear_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = std::fs::remove_file(&self.ai.key_path);
+        let _ = std::fs::remove_file(&self.ai.settings_path);
+        self.ai.api_key.clear();
+        self.ai.key_provider.clear();
+        self.ai.saved = false;
+        self.ai.using_env = false;
+        self.ai.effective = None;
+        self.ai.effective_provider.clear();
+        let default = creative::provider_preset("deepseek");
+        self.ai.provider = default.id.into();
+        self.ai.protocol = default.protocol;
+        self.ai.base_url = default.base_url.into();
+        self.ai.model = default.default_model.into();
+        self.ai.models.clear();
+        self.ai.models_open = false;
+        self.ai_base_input.update(cx, |input, cx| input.set_value(default.base_url, window, cx));
+        self.ai_model_input.update(cx, |input, cx| input.set_value(default.default_model, window, cx));
+        self.ai.seq = self.ai.seq.wrapping_add(1);
+        self.ai.rx = None;
+        self.ai_key_input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.ai.expanded = true;
+        self.ai.notice = Some("已清除界面保存的配置与加密密钥；本地灵感引擎仍可使用".into());
+        self.ai.notice_error = false;
+        cx.notify();
+    }
+
+    fn ai_pick_model(&mut self, model: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai.model = model.clone();
+        self.ai_model_input.update(cx, |input, cx| input.set_value(model, window, cx));
+        self.ai.models_open = false;
+        self.ai.notice = Some("已选择模型；点「保存配置」后生效".into());
+        self.ai.notice_error = false;
+        cx.notify();
+    }
+
+    fn creative_poll(&mut self) {
+        let Some(rx) = self.creative.rx.as_ref() else { return };
+        match rx.try_recv() {
+            Ok((seq, preset, notice)) => {
+                if seq != self.creative.seq { return; }
+                self.creative.rx = None;
+                self.creative.notice = notice;
+                self.creative.output = Some(preset);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.creative.rx = None;
+                self.creative.notice = Some("生成线程意外退出，可重新生成；当前预览未改动".into());
+            }
+        }
+    }
+
+    fn creative_spawn<F>(&mut self, job: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce() -> (creative::GeneratedPreset, Option<String>) + Send + 'static,
+    {
+        self.creative.seq = self.creative.seq.wrapping_add(1);
+        let seq = self.creative.seq;
+        let (tx, rx) = mpsc::channel();
+        self.creative.rx = Some(rx);
+        self.creative.notice = Some("正在构思色板与画面…".into());
+        let spawned = std::thread::Builder::new().name("creative-ai".into()).spawn(move || {
+            let (preset, notice) = job();
+            let _ = tx.send((seq, preset, notice));
+        });
+        if let Err(e) = spawned {
+            self.creative.rx = None;
+            self.creative.notice = Some(format!("无法启动生成线程：{e}"));
+        }
+        cx.notify();
+    }
+
+    fn creative_generate(&mut self, cx: &mut Context<Self>) {
+        if self.creative.is_busy() { return; }
+        let prompt = self.creative_prompt.read(cx).value().trim().to_string();
+        if prompt.is_empty() {
+            self.creative.notice = Some("先写一句画面描述；也可以点上面的示例填入。".into());
+            cx.notify();
+            return;
+        }
+        let prompt = prompt.chars().take(360).collect::<String>();
+        self.creative.seed = self.creative.seed.wrapping_add(1);
+        let seed = self.creative.seed;
+        let mode = self.creative.mode;
+        let Some(cfg) = self.ai.effective.clone() else {
+            self.creative.output = Some(creative::generate_local(&prompt, mode, seed, &self.model));
+            self.creative.notice = None;
+            cx.notify();
+            return;
+        };
+        let model = self.model.clone();
+        self.creative_spawn(move || creative::generate_smart(&prompt, mode, seed, &model, Some(cfg)), cx);
+    }
+
+    fn creative_vary(&mut self, draft: mhub::Draft, cx: &mut Context<Self>) {
+        if self.creative.is_busy() { return; }
+        let prompt = self.creative_prompt.read(cx).value().trim().chars().take(300).collect::<String>();
+        self.creative.seed = self.creative.seed.wrapping_add(1);
+        let seed = self.creative.seed;
+        let Some(cfg) = self.ai.effective.clone() else {
+            self.creative.output = Some(creative::vary_local(&draft, &prompt, seed));
+            self.creative.notice = Some(format!("基于 #{}「{}」做本地色相 / 亮度 / 流速变奏；原预设未改动。", draft.id, truncate(&draft.title, 12)));
+            cx.notify();
+            return;
+        };
+        self.creative_spawn(move || creative::vary_smart(&draft, &prompt, seed, Some(cfg)), cx);
+    }
+
+    fn creative_stage_gif(&self, preset: &creative::GeneratedPreset) -> Result<PathBuf, String> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        preset.title.hash(&mut h);
+        preset.seed.hash(&mut h);
+        preset.frames.len().hash(&mut h);
+        preset.frames.first().map(|f| f.first()).hash(&mut h);
+        let id = (h.finish() & 0x0fff_ffff_ffff_ffff).max(1);
+        let dir = self.scene_path.parent().unwrap_or_else(|| Path::new(".")).join("generated");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建生成素材目录：{e}"))?;
+        let path = dir.join(format!("ai-{id:016x}.gif"));
+        let draft = preset.to_draft(id);
+        mhub::write_gif(&draft, &self.model, &path).map_err(|e| format!("生成动画 GIF 失败：{e}"))?;
+        Ok(path)
+    }
+
+    fn creative_apply(&mut self, cx: &mut Context<Self>) {
+        let Some(preset) = self.creative.output.clone() else { return };
+        let staged = match preset.mode {
+            creative::CreativeMode::Static => None,
+            creative::CreativeMode::Animation => match self.creative_stage_gif(&preset) {
+                Ok(p) => Some(p),
+                Err(e) => { self.creative.notice = Some(e); cx.notify(); return; }
+            },
+        };
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        preset.title.hash(&mut h); preset.seed.hash(&mut h);
+        let draft = preset.to_draft(h.finish());
+        match self.cloud_apply_draft_state(&draft, staged.as_deref(), true) {
+            Ok(()) => {
+                self.page = Page::Effects;
+                self.sync_mode = SyncMode::Screen;
+                self.open_picker = None;
+                self.toast = Some((format!("已载入「{}」· {} 帧，保存前不会写入场景库", truncate(&preset.title, 16), preset.frame_count()), Instant::now()));
+            }
+            Err(e) => self.creative.notice = Some(format!("应用失败：{e}")),
+        }
+        cx.notify();
+    }
+
+    fn creative_save_scene(&mut self, cx: &mut Context<Self>) {
+        let Some(preset) = self.creative.output.clone() else { return };
+        let media_path = if preset.mode == creative::CreativeMode::Animation {
+            match self.creative_stage_gif(&preset) {
+                Ok(p) => Some(p.display().to_string()),
+                Err(e) => { self.creative.notice = Some(e); cx.notify(); return; }
+            }
+        } else { None };
+        let mut name = preset.title.chars().take(24).collect::<String>();
+        if self.scenes.iter().any(|s| s.name == name) {
+            name = format!("{} · {:04X}", preset.title.chars().take(16).collect::<String>(), preset.seed as u16);
+        }
+        let animated = preset.mode == creative::CreativeMode::Animation;
+        let scene_rate = if animated { preset.to_draft(1).scene_rate() } else { 40 };
+        let current_brightness = self.hub.state().brightness;
+        let accent = preset.poster_frame().iter().find(|c| **c != [0, 0, 0]).copied().unwrap_or([0x00, 0xde, 0xb0]);
+        let scene = Scene {
+            name: name.clone(), effect: if animated { EffectKind::Image } else { EffectKind::Paint },
+            color: accent, from: [0, 0, 0], to: [0x00, 0xde, 0xb0], angle: 0.0, speed: 1.0, brightness: current_brightness,
+            sensitivity: 1.0, beat_sens: 1.0, direction: 0, expansion_range: default_expansion_range(),
+            expansion_speed: 1.0, radius_scale: 1.0, petal_count: default_petal_count(),
+            palette: default_palette(), scale: 1.0, saturation: 1.0, rate: scene_rate,
+            custom: if animated { None } else { preset.frames.first().cloned() },
+            media_path, audio_source: None, cloud_id: None, auto_apps: Vec::new(),
+        };
+        let mut candidate = self.scenes.clone();
+        candidate.push(scene);
+        if candidate.len() > 6 { candidate.remove(0); }
+        match self.write_scenes(&candidate) {
+            Ok(()) => {
+                self.scenes = candidate;
+                self.toast = Some((format!("已保存「{}」到场景库", truncate(&name, 18)), Instant::now()));
+                self.auto_reevaluate_current();
+            }
+            Err(e) => self.creative.notice = Some(format!("保存场景失败：{e}")),
+        }
+        cx.notify();
+    }
+
+    /// 应用界面上当前显示的方案本体，而不是按排序索引重新计算；保留用户当前全局亮度。
+    fn creative_apply_audio(&mut self, r: creative::AudioRecommendation, cx: &mut Context<Self>) {
+        if self.desired_audio.is_none() { self.desired_audio = Some(AudioMode::System); }
+        self.set_effect(r.effect);
+        {
+            let mut st = self.hub.state.lock().unwrap();
+            st.from = r.from;
+            st.to = r.to;
+            st.color = r.accent;
+            st.palette = [r.from, r.to, r.accent, r.from];
+            st.speed = r.speed;
+            st.sensitivity = r.sensitivity;
+        }
+        self.toast = Some((format!("已应用音色推荐：{}", r.title), Instant::now()));
+        cx.notify();
+    }
+
+    fn creative_start_audio(&mut self, cx: &mut Context<Self>) {
+        if self.hub.audio.snapshot().active {
+            self.desired_audio = None;
+            self.hub.audio.stop();
+            self.toast = Some(("已停止音乐质感分析".into(), Instant::now()));
+        } else {
+            self.desired_audio = Some(AudioMode::System);
+            self.hub.audio.start(AudioMode::System, self.audio_output.clone());
+            self.toast = Some(("开始采集系统声音做质感分析（不写键盘）".into(), Instant::now()));
+        }
+        cx.notify();
+    }
+
     fn cloud_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let kind = self.cloud.kind;
         let model_name = mhub::CLOUD_MODELS[self.cloud.model.min(mhub::CLOUD_MODELS.len() - 1)];
@@ -6281,6 +6962,520 @@ impl Field75App {
     }
 
     /// 「关于」页：版本、GitHub Releases 检查、下载校验与重启安装，以及本机适配声明。
+    /// 灵感工坊顶部的 AI 服务配置：常用厂商预设、加密 Key、动态拉取可用模型。
+    fn ai_settings_panel(&self, _window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let preset = creative::provider_preset(&self.ai.provider);
+        let active = self.ai.effective();
+        let active_name = creative::provider_preset(&self.ai.effective_provider).name;
+        let typed_key = !self.ai_key_input.read(cx).value().trim().is_empty();
+        let key_status = if typed_key { "已输入新密钥（待保存）" }
+            else if self.ai.using_env { "环境变量密钥生效" }
+            else if self.ai.key_provider == self.ai.provider && !self.ai.api_key.is_empty() { "已保存 · DPAPI 加密" }
+            else if preset.key_optional { "本机服务可免密钥" } else { "未配置密钥" };
+        let key_ready = typed_key
+            || self.ai.using_env
+            || (self.ai.key_provider == self.ai.provider && (!self.ai.api_key.is_empty() || preset.key_optional));
+        let status_text = match &active {
+            Some(cfg) => format!("当前生效 · {} · {}", active_name, cfg.sanitized_model()),
+            None => "本地灵感引擎（未配置 AI）".into(),
+        };
+        let mut card = div().id("ai-config-panel").debug_selector(|| "ai-config-panel".to_owned())
+            .flex().flex_col().gap(px(8.)).px(px(16.)).py(px(11.)).mb(px(12.)).rounded(px(4.))
+            .bg(c(0xffffff)).border_1().border_color(c(if active.is_some() { 0xb9d8ff } else { LINE }))
+            .child(div().flex().items_center().gap(px(9.))
+                .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(c(if active.is_some() { 0x4f68ff } else { 0xc0bbad })))
+                .child(mono("AI SERVICE / CONFIG", 8., FAINT))
+                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(c(INK)).child("AI 服务配置"))
+                .child(div().px(px(7.)).py(px(2.)).rounded_full().bg(c(if active.is_some() { 0xeaf1ff } else { PANEL }))
+                    .text_size(px(8.5)).text_color(c(if active.is_some() { 0x315bc7 } else { MUTED })).child(status_text))
+                .child(div().flex_1())
+                .child(mono(key_status, 8.5, if key_ready { 0x0a8b72 } else { MUTED }))
+                .child(about_button("ai-config-toggle", if self.ai.expanded { "收起配置" } else { "展开配置" }, false, true)
+                    .h(px(27.)).px(px(11.)).text_size(px(9.5))
+                    .on_click(cx.listener(|this, _, _, cx| { this.ai.expanded = !this.ai.expanded; cx.notify(); }))));
+        if self.ai.expanded {
+            let mut providers = div().flex().flex_wrap().items_center().gap(px(3.));
+            for p in creative::AI_PROVIDERS {
+                let selected = self.ai.provider == p.id;
+                let id = p.id;
+                let mut chip = div().id(format!("ai-provider-{}", p.id)).debug_selector(move || format!("ai-provider-{id}"))
+                    .h(px(25.)).px(px(6.)).rounded(px(3.)).flex().items_center().gap(px(3.))
+                    .text_size(px(9.5)).font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).cursor_pointer()
+                    .child(if selected { "● " } else { "" }).child(p.name)
+                    .on_click(cx.listener(move |this, _, window, cx| this.ai_select_provider(id, window, cx)));
+                chip = if selected { chip.bg(c(0x20325f)).text_color(c(0xffffff)) }
+                    else { chip.bg(c(PANEL)).border_1().border_color(c(LINE2)).text_color(c(INK_SOFT)).hover(|s| s.bg(c(0xeeebe3))) };
+                providers = providers.child(chip);
+            }
+            let field = |label: &'static str, hint: &'static str, input: Entity<InputState>| {
+                div().flex().flex_col().gap(px(4.)).flex_1().min_w(px(0.))
+                    .child(div().flex().items_center().gap(px(6.)).child(mono(label, 9., INK_SOFT)).child(mono(hint, 8.5, FAINT)))
+                    .child(div().flex().items_center().h(px(34.)).rounded(px(3.)).border_1().border_color(c(0xc9c3b6)).bg(c(0xfdfcf9))
+                        .px(px(10.))
+                        .child(div().flex_1().min_w(px(0.)).h(px(28.))
+                            .text_size(px(11.5)).text_color(c(INK)).child(Input::new(&input))))
+            };
+            let key_field = field("API KEY", if self.ai.using_env { "环境变量接管中；输入新 Key 可改为界面保存" } else { "仅 DPAPI 加密落盘，遮罩输入" }, self.ai_key_input.clone());
+            let base_field = field("BASE URL", "https:// 或本机 loopback", self.ai_base_input.clone());
+            let models_open = self.ai.models_open && !self.ai.models.is_empty();
+            let raw_model = self.ai_model_input.read(cx).value().trim().to_ascii_lowercase();
+            // 已选中的完整模型名打开时显示全部；开始键入片段 / 别的名字后才作为筛选词。
+            let filter = if self.ai.models.iter().any(|m| m.to_ascii_lowercase() == raw_model) { String::new() } else { raw_model.clone() };
+            let mut matched: Vec<&String> = self.ai.models.iter().filter(|m| filter.is_empty() || m.to_ascii_lowercase().contains(&filter)).collect();
+            if let Some(ix) = matched.iter().position(|m| m.to_ascii_lowercase() == raw_model) {
+                let selected = matched.remove(ix);
+                matched.insert(0, selected);
+            }
+            let total_match = matched.len();
+            let model_toggle_id = "ai-model-toggle";
+            let mut model_control = div()
+                .flex().items_center().h(px(34.)).rounded(px(3.))
+                .border_1().border_color(c(if models_open { INK } else { 0xc9c3b6 })).bg(c(0xfdfcf9))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                    if event.keystroke.key == "escape" && this.ai.models_open {
+                        this.ai.models_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(div().flex_1().min_w(px(0.)).h(px(28.)).pl(px(10.))
+                    .debug_selector(|| "ai-model-input".to_owned())
+                    .text_size(px(11.5)).text_color(c(INK)).child(Input::new(&self.ai_model_input)))
+                .child(div().id(model_toggle_id).debug_selector(|| model_toggle_id.to_owned())
+                    .w(px(30.)).h(px(32.)).flex_shrink_0().flex().items_center().justify_center()
+                    .text_size(px(10.)).text_color(c(if models_open { INK } else { MUTED })).cursor_pointer()
+                    .hover(|s| s.bg(c(0xece8de))).rounded_r(px(2.))
+                    .child(if models_open { "▴" } else { "▾" })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.ai.models.is_empty() {
+                            this.ai.notice = Some("还没有模型列表：先点「获取可用模型」，或直接手输模型名".into());
+                            this.ai.notice_error = false;
+                        } else {
+                            this.ai.models_open = !this.ai.models_open;
+                            if this.ai.models_open {
+                                this.ai_model_input.update(cx, |input, cx| input.focus(window, cx));
+                            }
+                        }
+                        cx.notify();
+                    })));
+            if models_open { model_control = model_control.border_color(c(0x4f68ff)); }
+            let mut model_field = div().relative().w(px(252.)).flex_shrink_0().flex().flex_col().gap(px(4.))
+                .child(div().flex().items_center().gap(px(6.))
+                    .child(mono("MODEL", 9., INK_SOFT))
+                    .child(mono(if self.ai.models.is_empty() { "手输模型名" } else if models_open { "输入筛选 · 点选模型" } else { "点击展开 / 输入筛选" }, 8.5, FAINT)))
+                .child(model_control);
+            if models_open {
+                let mut list = div().id("ai-model-list").debug_selector(|| "ai-model-list".to_owned())
+                    .absolute().top(px(54.)).right(px(0.)).w(px(448.)).max_h(px(232.))
+                    .rounded(px(4.)).border_1().border_color(c(LINE)).bg(c(CARD))
+                    .flex().flex_col().py(px(3.)).overflow_y_scroll();
+                list = list.child(div().px(px(10.)).pt(px(4.)).pb(px(5.)).flex().items_center().justify_between()
+                    .border_b_1().border_color(c(LINE2))
+                    .child(mono(format!("可用 {} · 匹配 {} · 输入关键词继续筛选", self.ai.models.len(), total_match), 8.5, MUTED))
+                    .child(mono("点 ▴ 收起", 8., FAINT)));
+                if matched.is_empty() {
+                    list = list.child(div().px(px(10.)).py(px(10.)).text_size(px(10.5)).text_color(c(MUTED))
+                        .child("没有匹配的模型；可以直接保存手输的模型名，或改关键词。"));
+                } else {
+                    for (idx, name) in matched.iter().enumerate() {
+                        let selected = name.to_ascii_lowercase() == raw_model;
+                        let chosen = (*name).clone();
+                        let mut option = div().id(format!("ai-model-option-{idx}"))
+                            .debug_selector(move || format!("ai-model-option-{idx}"))
+                            .h(px(28.)).mx(px(4.)).px(px(8.)).rounded(px(2.))
+                            .flex().items_center().gap(px(8.)).cursor_pointer()
+                            .text_size(px(10.5)).text_color(c(if selected { INK } else { INK_SOFT }))
+                            .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(mono(truncate(name, 56), 10., if selected { INK } else { INK_SOFT })))
+                            .child(mono(if selected { "✓ 当前" } else { "" }, 8.5, MINT))
+                            .on_click(cx.listener(move |this, _, window, cx| this.ai_pick_model(chosen.clone(), window, cx)));
+                        option = if selected { option.bg(c(0xedf3ff)).font_weight(FontWeight::SEMIBOLD) }
+                            else { option.hover(|s| s.bg(c(0xf2f0ea))) };
+                        list = list.child(option);
+                    }
+                }
+                model_field = model_field.child(deferred(list));
+            }
+            let busy = self.ai.is_busy();
+            let mut fetch_btn = about_button("ai-fetch-models", if busy { "正在获取模型…" } else { "获取可用模型" }, false, !busy);
+            if !busy {
+                fetch_btn = fetch_btn.on_click(cx.listener(|this, _, _, cx| this.ai_fetch_models(cx)));
+            }
+            card = card
+                .child(providers)
+                .child(div().flex().items_end().gap(px(8.))
+                    .child(div().id("ai-key-field").w(px(360.)).flex_shrink_0()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            if this.ai.models_open { this.ai.models_open = false; cx.notify(); }
+                        }))
+                        .child(key_field))
+                    .child(div().id("ai-base-field").flex_1().min_w(px(0.)).debug_selector(|| "ai-base-field".to_owned())
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            if this.ai.models_open { this.ai.models_open = false; cx.notify(); }
+                        }))
+                        .child(base_field))
+                    .child(model_field))
+                .child(div().flex().items_center().gap(px(8.))
+                    .child(fetch_btn)
+                    .child(about_button("ai-save-config", "保存配置", true, true)
+                        .on_click(cx.listener(|this, _, window, cx| this.ai_save_config(window, cx))))
+                    .child(about_button("ai-clear-config", "清除已保存配置", false, true)
+                        .h(px(28.)).px(px(11.)).text_size(px(9.5))
+                        .on_click(cx.listener(|this, _, window, cx| this.ai_clear_config(window, cx))))
+                    .child(div().flex_1())
+                    .child(mono(preset.hint, 8.5, FAINT)));
+            if let Some(n) = &self.ai.notice {
+                card = card.child(div().px(px(9.)).py(px(6.)).rounded(px(3.))
+                    .bg(c(if self.ai.notice_error { 0xfff0eb } else { 0xedf7f3 }))
+                    .text_size(px(9.5)).text_color(c(if self.ai.notice_error { 0xb43d12 } else { 0x0d735d })).child(n.clone()));
+            }
+        } else if self.ai.notice_error {
+            if let Some(n) = &self.ai.notice {
+                card = card.child(div().text_size(px(9.)).text_color(c(CORAL)).child(n.clone()));
+            }
+        }
+        card
+    }
+
+    /// 05 灵感工坊：一句话生成、云端种子衍生、音乐质感画像与推荐。
+    fn creative_page(&self, _window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let ai_panel = self.ai_settings_panel(_window, cx);
+        let ai = self.ai.effective();
+        let active_provider = creative::provider_preset(&self.ai.effective_provider).name;
+        let busy = self.creative.is_busy();
+        let audio = self.hub.audio.snapshot();
+        let insight = creative::audio_insight(&audio);
+        let recs = self.creative.advisor.recommendations();
+        let recs_ready = self.creative.advisor.ready();
+        let recs_filled = self.creative.advisor.filled();
+        let generate_label = if busy { "正在构思…" } else if ai.is_some() { "AI 生成" } else { "本地生成" };
+        let provider_hint: &'static str = match &ai {
+            Some(_) => "AI 仅接收文字与摘要信息，不上传原始画面或音频。",
+            None => "本地生成无需联网；需要 AI 编导时展开上方「AI 服务配置」。",
+        };
+        const EXAMPLES: [&str; 4] = [
+            "深海荧光蓝到薄荷青，像极光流动，少量星点闪烁",
+            "暖橙落日渐变到紫罗兰，用复古声浪条纹铺满键盘",
+            "粉白糖樱爱心，中心更亮，缓慢心跳脉冲",
+            "新年红金折光，锐利闪电与热闹的节拍星火",
+        ];
+        let header = div()
+            .flex().items_end().justify_between().pb(px(12.))
+            .child(
+                div().flex().flex_col().gap(px(3.))
+                    .child(mono("CREATE / PROMPT · VARIATION · MUSIC", 8., FAINT))
+                    .child(div().text_size(px(30.)).font_weight(FontWeight::SEMIBOLD).text_color(c(INK)).child("灵感工坊"))
+                    .child(div().text_size(px(11.5)).text_color(c(MUTED)).child("用一句话、一个云端种子，或此刻的音乐质感，得到可以直接上键盘的灯效。")),
+            )
+            .child(
+                div().flex().items_center().gap(px(8.)).pb(px(4.))
+                    .child(div().px(px(9.)).py(px(5.)).rounded_full().bg(c(if ai.is_some() { 0xe8f2ff } else { 0xe6f7f1 }))
+                        .text_size(px(9.5)).font_weight(FontWeight::MEDIUM).text_color(c(if ai.is_some() { 0x2864c7 } else { 0x0a7f65 }))
+                        .child(if ai.is_some() { format!("AI 编导 · {}", active_provider) } else { "本地灵感引擎".into() }))
+                    .child(div().px(px(9.)).py(px(5.)).rounded_full().bg(c(PANEL)).border_1().border_color(c(LINE))
+                        .text_size(px(9.5)).text_color(c(INK_SOFT)).child("所有结果先预览，再应用")),
+            );
+
+        // ── 文字创作卡 ─────────────────────────────────────────────
+        let mut mode_row = div().flex().items_center().gap(px(6.));
+        for (m, id, label) in [
+            (creative::CreativeMode::Static, "creative-mode-static", "静态预设"),
+            (creative::CreativeMode::Animation, "creative-mode-animation", "动态动画"),
+        ] {
+            let active = self.creative.mode == m;
+            let mut b = div().id(id).debug_selector(move || id.to_owned()).h(px(30.)).px(px(13.)).rounded(px(3.))
+                .flex().items_center().gap(px(6.)).cursor_pointer().text_size(px(11.)).font_weight(FontWeight::MEDIUM)
+                .child(if m == creative::CreativeMode::Animation { "≋ " } else { "▦ " })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| { this.creative.mode = m; cx.notify(); }));
+            if active {
+                b = b.bg(c(INK)).text_color(c(0xffffff)).hover(|s| s.bg(c(0x2f2d29)));
+            } else {
+                b = b.bg(c(0xffffff)).border_1().border_color(c(LINE)).text_color(c(INK_SOFT)).hover(|s| s.bg(c(PANEL)));
+            }
+            mode_row = mode_row.child(b);
+        }
+        mode_row = mode_row.child(div().flex_1()).child(mono("描述越具体，构图与配色越贴近你的想象", 8.5, FAINT));
+
+        let mut generate_btn = div().id("creative-generate").debug_selector(|| "creative-generate".to_owned())
+            .h(px(36.)).px(px(20.)).rounded(px(3.)).flex().items_center().justify_center().gap(px(7.))
+            .text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(generate_label);
+        if busy || self.creative_prompt.read(cx).value().trim().is_empty() {
+            generate_btn = generate_btn.bg(c(0xd8d3c8)).text_color(c(0xffffff));
+        } else {
+            generate_btn = generate_btn.bg(c(0xff5a1f)).text_color(c(0xffffff)).cursor_pointer()
+                .hover(|s| s.bg(c(0xe84812))).on_click(cx.listener(|this, _, _, cx| this.creative_generate(cx)));
+        }
+        let mut examples_row = div().flex().flex_wrap().items_center().gap(px(6.));
+        for (idx, example) in EXAMPLES.iter().enumerate() {
+            examples_row = examples_row.child(
+                div().id(format!("creative-example-{idx}")).debug_selector(move || format!("creative-example-{idx}"))
+                    .px(px(9.)).h(px(25.)).rounded_full().bg(c(0xf1eee6)).border_1().border_color(c(LINE2))
+                    .flex().items_center().text_size(px(9.5)).text_color(c(INK_SOFT)).cursor_pointer()
+                    .hover(|s| s.bg(c(0xffffff)).border_color(c(LINE)))
+                    .child(format!("例 {} · {}", idx + 1, truncate(example, 20)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.creative_prompt.update(cx, |input, cx| input.set_value(example.to_string(), window, cx));
+                        cx.notify();
+                    })),
+            );
+        }
+        let composer = div().flex().flex_col().gap(px(10.)).p(px(18.)).rounded(px(4.))
+            .bg(c(0xffffff)).border_1().border_color(c(LINE))
+            .child(div().flex().items_center().justify_between()
+                .child(div().flex().items_center().gap(px(8.))
+                    .child(mono("01 / DESCRIBE", 8., FAINT))
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(c(INK)).child("一句话，点亮它")))
+                .child(mono("HSV / PATTERN / MOTION", 8., FAINT)))
+            .child(div().flex().items_center().h(px(40.)).rounded(px(4.)).border_1().border_color(c(0xc9c3b6)).bg(c(0xfdfcf9))
+                .px(px(12.))
+                .child(div().flex_1().min_w(px(0.)).h(px(34.))
+                    .text_size(px(13.)).text_color(c(INK)).child(Input::new(&self.creative_prompt))))
+            .child(examples_row)
+            .child(div().flex().items_center().gap(px(10.))
+                .child(mode_row)
+                .child(generate_btn))
+            .child(div().text_size(px(9.)).text_color(c(FAINT)).child(provider_hint));
+
+        let notice_card = self.creative.notice.as_ref().map(|msg| {
+            let is_busy = busy;
+            div().px(px(12.)).py(px(8.)).rounded(px(3.)).bg(c(if is_busy { 0xf0f4ff } else { 0xfff5e8 }))
+                .border_1().border_color(c(if is_busy { 0xcfdcff } else { 0xffd8ad }))
+                .text_size(px(10.)).text_color(c(if is_busy { 0x315bc7 } else { 0x8a4a12 })).child(msg.clone())
+        });
+
+        // ── 成品预览 ───────────────────────────────────────────────
+        let result_card = if let Some(out) = &self.creative.output {
+            let poster = out.poster_frame().to_vec();
+            let is_anim = out.mode == creative::CreativeMode::Animation;
+            let parent = out.parent_cloud_id.map(|id| format!("衍生自 #{id} · {}", out.parent_title.as_deref().map(|s| truncate(s, 14)).unwrap_or_default()));
+            let provider_color = if out.provider.contains("AI") { 0x4f68ff } else { 0x0a9b7b };
+            let palette_dots = out.recipe.as_ref().map(|r| {
+                let mut dots = div().flex().items_center().gap(px(5.));
+                for col in r.palette { dots = dots.child(div().w(px(16.)).h(px(16.)).rounded_full().bg(hex_rgb(col)).border_1().border_color(ca(0x30000000))); }
+                dots
+            });
+            let mut preview_meta = div().flex().flex_col().gap(px(8.)).flex_1()
+                .child(div().flex().items_center().gap(px(6.))
+                    .child(div().px(px(7.)).py(px(3.)).rounded(px(2.)).bg(c(0x263244)).text_size(px(9.)).text_color(c(0x9fe3d2)).child(out.mode.label()))
+                    .child(div().px(px(7.)).py(px(3.)).rounded(px(2.)).bg(c(0x263244)).text_size(px(9.)).text_color(c(0xc7d2e5)).child(if is_anim { "循环 GIF · 应用后播放" } else { "88 槽 · 逐键 RGB" })))
+                .child(div().text_size(px(10.)).text_color(c(0xd8deea)).child(format!("{} 帧 · {:.2} 秒 · 预览取代表帧", out.frame_count(), out.duration_ms() as f32 / 1000.0)))
+                .child(mono(format!("seed {:08X}", out.seed & 0xffff_ffff), 8.5, 0x8fa0b8));
+            if let Some(dots) = palette_dots { preview_meta = preview_meta.child(dots); }
+            if let Some(p) = parent { preview_meta = preview_meta.child(div().text_size(px(9.)).text_color(c(0x9fe3d2)).child(p)); }
+            let mut card = div().flex().flex_col().gap(px(10.)).p(px(18.)).rounded(px(4.))
+                .bg(c(0xffffff)).border_1().border_color(c(LINE))
+                .child(div().flex().items_center().justify_between()
+                    .child(div().flex().items_center().gap(px(8.))
+                        .child(mono("02 / RESULT", 8., FAINT))
+                        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c(INK)).child(out.title.clone())))
+                    .child(div().px(px(8.)).py(px(3.)).rounded_full().bg(ca(match provider_color { 0x4f68ff => 0x183366ff, _ => 0x1846a179 }))
+                        .text_size(px(9.)).font_weight(FontWeight::MEDIUM).text_color(c(provider_color)).child(out.provider.clone())))
+                .child(div().text_size(px(10.5)).text_color(c(INK_SOFT)).child(out.description.clone()))
+                .child(div().flex().gap(px(16.)).items_center().p(px(14.)).rounded(px(4.)).bg(c(0x171b22)).border_1().border_color(c(0x242b37))
+                    .child(self.preset_keyboard_preview(&poster, true))
+                    .child(preview_meta))
+                .child(div().flex().items_center().gap(px(8.))
+                    .child(about_button("creative-apply", "应用并查看大键盘", true, !busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.creative_apply(cx))))
+                    .child(about_button("creative-save", "保存到场景", false, !busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.creative_save_scene(cx))))
+                    .child(div().flex_1())
+                    .child(mono(if is_anim { "保存后写入 generated/*.gif" } else { "保存为独立手绘场景" }, 8., FAINT)));
+            if let Some(n) = notice_card { card = card.child(n); }
+            card
+        } else {
+            let mut empty = div().flex().flex_col().gap(px(10.)).p(px(18.)).rounded(px(4.))
+                .bg(c(0xffffff)).border_1().border_color(c(LINE))
+                .child(mono("02 / RESULT", 8., FAINT))
+                .child(div().flex().items_center().gap(px(12.)).py(px(10.))
+                    .child(div().w(px(46.)).h(px(46.)).rounded(px(4.)).bg(c(PANEL)).border_1().border_color(c(LINE2))
+                        .flex().items_center().justify_center().text_size(px(20.)).text_color(c(FAINT)).child("✦"))
+                    .child(div().flex().flex_col().gap(px(3.))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(c(INK_SOFT)).child("你的第一束光会出现在这里"))
+                        .child(div().text_size(px(10.)).text_color(c(MUTED)).child("静态是一张逐键配方，动画是连续的 24 帧循环；也可以让右边「云端种子」或「音乐画像」来开场。"))))
+                .child(div().h(px(1.)).bg(c(LINE2)))
+                .child(div().flex().items_center().gap(px(14.))
+                    .child(mono("静态 → Paint 逐键", 9., MUTED))
+                    .child(mono("动画 → GIF 循环", 9., MUTED))
+                    .child(mono("不改动云端原预设", 9., MUTED))
+                    .child(div().flex_1())
+                    .child(mono("LOCAL FIRST", 8., FAINT)));
+            if let Some(n) = notice_card { empty = empty.child(n); }
+            empty
+        };
+
+        let left_col = div().flex().flex_col().gap(px(12.)).flex_1().min_w(px(0.)).child(composer).child(result_card);
+
+        // ── 音乐质感画像（只读分析）───────────────────────────────
+        let mut audio_card = div().flex().flex_col().gap(px(9.)).p(px(16.)).rounded(px(4.))
+            .bg(c(0xffffff)).border_1().border_color(c(LINE))
+            .child(div().flex().items_center().justify_between()
+                .child(mono("MUSIC TEXTURE / LIVE", 8., FAINT))
+                .child(div().flex().items_center().gap(px(5.))
+                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(c(if audio.active { 0x00b88c } else { 0xb8b1a3 })))
+                    .child(mono(if audio.active { "采集中" } else { "未采集" }, 8.5, if audio.active { 0x07856c } else { FAINT }))))
+            .child(div().flex().items_center().justify_between().gap(px(8.))
+                .child(div().flex().flex_col().gap(px(2.)).flex_1()
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(c(INK)).child("此刻的音色，适合什么光"))
+                    .child(div().text_size(px(9.)).text_color(c(MUTED)).child("频谱质心 / 平坦度 / 瞬态 / 低频能量 → 3 个候选")))
+                .child({
+                    let id = "creative-audio-toggle";
+                    let mut b = div().id(id).debug_selector(|| id.to_owned()).h(px(29.)).px(px(10.)).rounded(px(3.))
+                        .flex().items_center().text_size(px(9.5)).font_weight(FontWeight::MEDIUM).cursor_pointer()
+                        .child(if audio.active { "停止分析" } else { "采集系统声音" })
+                        .on_click(cx.listener(|this, _, _, cx| this.creative_start_audio(cx)));
+                    b = if audio.active { b.border_1().border_color(c(LINE)).bg(c(0xffffff)).text_color(c(INK_SOFT)).hover(|s| s.bg(c(PANEL))) }
+                        else { b.bg(c(0x1e8f79)).text_color(c(0xffffff)).hover(|s| s.bg(c(0x177563))) };
+                    b
+                }))
+            .child(div().text_size(px(8.5)).text_color(c(FAINT)).child("仅本机分析系统回环音频的低层声学特征；不上传音频，不写键盘。不是乐器识别。"));
+
+        let metric = |label: &'static str, value: f32, detail: &'static str, color: u32, active: bool| {
+            let v = value.clamp(0.0, 1.0);
+            div().flex().items_center().gap(px(8.)).h(px(20.))
+                .child(div().w(px(103.)).text_size(px(9.5)).text_color(c(INK_SOFT)).child(label))
+                .child(div().flex_1().h(px(6.)).rounded_full().bg(c(0xece8df)).overflow_hidden()
+                    .child(div().h_full().w(px(if active { 176.0 * v } else { 0.0 })).rounded_full().bg(c(color))))
+                .child(mono(format!("{:>3.0}%", if active { v * 100.0 } else { 0.0 }), 8.5, if active { INK_SOFT } else { FAINT }))
+                .child(div().w(px(50.)).text_size(px(8.)).text_color(c(FAINT)).child(detail))
+        };
+        let live = audio.active && audio.music_active;
+        if audio.active {
+            let brightness_text = if insight.brightness > 0.56 { "明亮" } else if insight.brightness < 0.32 { "暖暗" } else { "均衡" };
+            let texture_text = if insight.texture() > 0.55 { "宽带" } else if insight.texture() < 0.2 { "音调" } else { "湿润" };
+            let pulse_text = if insight.pulse > 0.55 { "强劲" } else if insight.pulse < 0.18 { "舒缓" } else { "律动" };
+            audio_card = audio_card
+                .child(div().flex().flex_col().gap(px(3.)).pt(px(2.))
+                    .child(metric("频谱亮度", insight.brightness, brightness_text, 0x35a7ff, live))
+                    .child(metric("暖色倾向", insight.warmth(), if insight.warmth() > 0.6 { "偏暖" } else { "偏冷" }, 0xff8d4a, live))
+                    .child(metric("宽带质感", insight.texture(), texture_text, 0x8a6dff, live))
+                    .child(metric("节拍瞬态", insight.pulse, pulse_text, 0x00b88c, live))
+                    .child(metric("音乐能量", insight.energy, if insight.energy > 0.55 { "充沛" } else { "轻柔" }, 0xffcc45, live))
+                    .child(mono(format!("低频能量 {:.0}% · 平滑平坦度 {:.3} · 32 段 FFT → 150 帧稳定窗（约 5 秒）", audio.bass * 100.0, audio.flatness), 8., FAINT)));
+            if !live {
+                audio_card = audio_card.child(div().p(px(9.)).rounded(px(3.)).bg(c(0xf4f1ea)).text_size(px(9.5)).text_color(c(MUTED)).child("采集已开启，等待音乐活动（播放系统声音或游戏音效）…"));
+            } else if !recs_ready {
+                let progress = (recs_filled as f32 / creative::RECOMMENDATION_WINDOW_FRAMES as f32).clamp(0.0, 1.0);
+                audio_card = audio_card.child(
+                    div().flex().flex_col().gap(px(7.)).p(px(10.)).rounded(px(3.)).bg(c(0xf4f1ea))
+                        .child(div().flex().items_center().justify_between()
+                            .child(div().text_size(px(10.)).font_weight(FontWeight::MEDIUM).text_color(c(INK_SOFT)).child("正在稳定音色窗口…"))
+                            .child(mono(format!("{} / {} 帧", recs_filled, creative::RECOMMENDATION_WINDOW_FRAMES), 8.5, MUTED)))
+                        .child(div().h(px(5.)).w_full().rounded_full().bg(c(0xe3dfd6)).overflow_hidden()
+                            .child(div().h_full().w(relative(progress)).rounded_full().bg(c(0x00a984))))
+                        .child(div().text_size(px(9.)).text_color(c(MUTED)).child("约 5 秒后给出 3 个候选；窗口未满时不展示或应用半成品推荐。")));
+            } else {
+                for (i, rec) in recs.iter().enumerate() {
+                    let score_pct = (rec.score.max(0.0) * 100.0).round() as u32;
+                    let chosen = rec.clone();
+                    audio_card = audio_card.child(
+                        div().flex().flex_col().gap(px(4.)).p(px(9.)).rounded(px(3.)).bg(c(0xf7f5ef)).border_1().border_color(c(LINE2))
+                            .child(div().flex().items_center().gap(px(6.))
+                                .child(mono(format!("#{}", i + 1), 8., FAINT))
+                                .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(c(INK)).child(rec.title))
+                                .child(div().flex().items_center().gap(px(3.))
+                                    .child(div().w(px(9.)).h(px(9.)).rounded_full().bg(hex_rgb(rec.from)))
+                                    .child(div().w(px(9.)).h(px(9.)).rounded_full().bg(hex_rgb(rec.to)))
+                                    .child(div().w(px(9.)).h(px(9.)).rounded_full().bg(hex_rgb(rec.accent))))
+                                .child(div().flex_1())
+                                .child(mono(format!("匹配 {score_pct}"), 8., MINT)))
+                            .child(div().text_size(px(9.)).text_color(c(INK_SOFT)).child(rec.reason.clone()))
+                            .child(div().flex().items_center().gap(px(6.))
+                                .child(mono(effect_meta(rec.effect).name, 8.5, MUTED))
+                                .child(div().flex_1())
+                                .child(about_button(
+                                    match i { 0 => "creative-rec-0", 1 => "creative-rec-1", _ => "creative-rec-2" },
+                                    "应用此方案", false, true,
+                                ).h(px(25.)).px(px(10.)).text_size(px(9.5)).on_click(cx.listener(move |this, _, _, cx| this.creative_apply_audio(chosen.clone(), cx)))))
+                    );
+                }
+            }
+        } else {
+            audio_card = audio_card.child(div().rounded(px(3.)).bg(c(0xf4f1ea)).p(px(12.)).flex().flex_col().gap(px(4.))
+                .child(div().text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(c(INK_SOFT)).child("还没有听到音乐"))
+                .child(div().text_size(px(9.5)).text_color(c(MUTED)).child("点右上「采集系统声音」只启动本机分析，不需要点亮键盘，也不会自动改写当前灯效。")));
+        }
+
+        // ── 云端种子变奏 ───────────────────────────────────────────
+        let mut seeds = div().flex().flex_col().gap(px(7.)).p(px(16.)).rounded(px(4.))
+            .bg(c(0xffffff)).border_1().border_color(c(LINE))
+            .child(div().flex().items_center().justify_between()
+                .child(mono("CLOUD SEED / REMIX", 8., FAINT))
+                .child(mono(format!("{} 条 · 公开来源保留", self.cloud.cards.len()), 8., FAINT)))
+            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(c(INK)).child("在原预设上继续生长"))
+            .child(div().text_size(px(9.)).text_color(c(MUTED)).child("读取已转换的 Field75 帧与时机，只改颜色 / 明暗 / 节奏；不改原预设，不上传社区。"));
+        let mut kind_tabs = div().flex().items_center().gap(px(5.));
+        for (kind, id, label) in [
+            (mhub::CloudKind::Still, "creative-seed-still", "静态种子"),
+            (mhub::CloudKind::Gif, "creative-seed-gif", "GIF 种子"),
+        ] {
+            let active = self.cloud.kind == kind;
+            let mut b = div().id(id).debug_selector(move || id.to_owned()).h(px(27.)).px(px(11.)).rounded(px(3.))
+                .flex().items_center().text_size(px(10.)).font_weight(FontWeight::MEDIUM).cursor_pointer()
+                .child(label).on_click(cx.listener(move |this, _, _, cx| { this.cloud_select_kind(kind); cx.notify(); }));
+            b = if active { b.bg(c(INK)).text_color(c(0xffffff)) } else { b.bg(c(PANEL)).border_1().border_color(c(LINE2)).text_color(c(INK_SOFT)).hover(|s| s.bg(c(0xeeebe3))) };
+            kind_tabs = kind_tabs.child(b);
+        }
+        seeds = seeds.child(kind_tabs);
+        let seed_kind_label = if self.cloud.kind == mhub::CloudKind::Gif { "GIF" } else { "静态" };
+        if (self.cloud.loading || !self.cloud.attempted) && self.cloud.cards.is_empty() {
+            seeds = seeds.child(div().py(px(14.)).flex().items_center().justify_center().text_size(px(10.)).text_color(c(MUTED)).child(format!("正在载入云端{seed_kind_label}预设…")));
+        } else if self.cloud.cards.is_empty() && self.cloud.error.is_some() {
+            let msg = self.cloud.error.clone().unwrap_or_default();
+            seeds = seeds.child(div().py(px(8.)).flex().flex_col().gap(px(6.))
+                .child(div().text_size(px(10.)).text_color(c(CORAL)).child(format!("载入失败：{}", truncate(&msg, 46))))
+                .child(about_button("creative-seed-retry", "重试载入", false, true).on_click(cx.listener(|this, _, window, cx| this.cloud_reload_all(window, cx)))));
+        } else if self.cloud.cards.is_empty() && !self.cloud.keyword.is_empty() {
+            let keyword = truncate(&self.cloud.keyword, 16);
+            seeds = seeds.child(div().py(px(8.)).flex().flex_col().gap(px(6.))
+                .child(div().text_size(px(10.)).text_color(c(INK_SOFT)).child(format!("搜索「{keyword}」没有命中可用的云端种子。")))
+                .child(about_button("creative-seed-clear", "清除搜索并查看全部", false, true).on_click(cx.listener(|this, _, window, cx| this.cloud_reload_all(window, cx)))));
+        } else if self.cloud.cards.is_empty() {
+            seeds = seeds.child(div().py(px(8.)).flex().flex_col().gap(px(6.))
+                .child(div().text_size(px(10.)).text_color(c(MUTED)).child(format!("当前类目暂无可用云端{seed_kind_label}种子。")))
+                .child(about_button("creative-seed-retry", "重新载入", false, true).on_click(cx.listener(|this, _, window, cx| this.cloud_reload_all(window, cx)))));
+        } else {
+            let mut shown = 0usize;
+            for card in self.cloud.cards.iter() {
+                if shown >= 4 { break; }
+                let Some(draft) = card.draft.clone() else { continue };
+                if draft.frames.is_empty() { continue; }
+                shown += 1;
+                let id_u = draft.id;
+                let title = truncate(&card.title, 18);
+                let seed_draft = draft.clone();
+                let active = !busy && ai.is_some();
+                seeds = seeds.child(
+                    div().flex().items_center().gap(px(7.)).p(px(7.)).rounded(px(3.)).bg(c(0xf7f5ef)).border_1().border_color(c(LINE2))
+                        .child(div().w(px(30.)).h(px(22.)).rounded(px(2.)).bg(hex_rgb(draft.frames.first().and_then(|f| f.iter().find(|c| **c != [0,0,0]).copied()).unwrap_or([60,64,72]))))
+                        .child(div().flex().flex_col().flex_1().min_w(px(0.))
+                            .child(div().text_size(px(10.)).font_weight(FontWeight::MEDIUM).text_color(c(INK)).child(title))
+                            .child(mono(format!("#{} · {} 帧 · {}", id_u, draft.frames.len(), draft.device), 8., FAINT)))
+                        .child(div().id(format!("creative-vary-{id_u}")).debug_selector(move || format!("creative-vary-{id_u}"))
+                            .h(px(26.)).px(px(10.)).rounded(px(3.)).bg(c(if active { 0x4f68ff } else { 0x1b6f5d }))
+                            .flex().items_center().text_size(px(9.5)).font_weight(FontWeight::MEDIUM).text_color(c(0xffffff)).cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .child(if ai.is_some() { "AI 变奏" } else { "生成变奏" })
+                            .on_click(cx.listener(move |this, _, _, cx| this.creative_vary(seed_draft.clone(), cx)))),
+                );
+            }
+            if shown == 0 {
+                seeds = seeds.child(div().py(px(12.)).text_size(px(10.)).text_color(c(MUTED)).child("这一页没有可用的已转换预设；切到另一类种子，或到云端社区刷新。"));
+            }
+            seeds = seeds.child(div().flex().items_center().gap(px(6.))
+                .child(mono("先在上面写一句期望，再点变奏；留空则自动选配色方向。", 8., FAINT)));
+        }
+
+        let right_col = div().w(px(356.)).flex_shrink_0().flex().flex_col().gap(px(12.)).child(audio_card).child(seeds);
+
+        div().id("creative-page").debug_selector(|| "creative-page".to_owned())
+            .flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.)).overflow_y_scroll()
+            .px(px(28.)).pt(px(16.)).pb(px(20.))
+            .child(header)
+            .child(ai_panel)
+            .child(div().flex().items_start().gap(px(14.)).child(left_col).child(right_col))
+    }
+
     fn about_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let version = updater::CURRENT_VERSION;
         let connected = *self.hub.connected.lock().unwrap();
@@ -7349,6 +8544,10 @@ impl Render for Field75App {
         self.cloud_poll_search();
         self.cloud_poll();
         self.about_poll();
+        self.creative_poll();
+        self.ai_poll();
+        let audio_frame = self.hub.audio.snapshot();
+        self.creative.observe_audio(&audio_frame);
         // 音频线程可能因为所选设备被拔掉而回落到系统默认；在界面刷新时把选择同步回“跟随系统默认”。
         self.reconcile_audio_selection();
         let state = self.hub.state();
@@ -7392,6 +8591,8 @@ impl Render for Field75App {
                     main = main.child(self.cloud_page(window, cx));
                 } else if self.page == Page::About {
                     main = main.child(self.about_page(cx));
+                } else if self.page == Page::Create {
+                    main = main.child(self.creative_page(window, cx));
                 } else {
                     main = main
                         .child(self.stage(&state, &frame, cx))
@@ -7502,6 +8703,9 @@ impl Render for Field75App {
             || transport_busy
             || self.cloud.loading
             || self.about.is_busy()
+            || self.creative.is_busy()
+            || self.ai.is_busy()
+            || (self.page == Page::Create && self.hub.audio.snapshot().active)
             || self.cloud.search_deadline.is_some()
             || Instant::now() < self.ui_grace_until
             || snapshot_waiting;
@@ -7515,6 +8719,11 @@ impl Render for Field75App {
 /// 同一时间只允许一个实例：两个进程抢同一个 HID 接口会让键盘灯交替闪（接管→丢掉→再接管）。
 #[cfg(windows)]
 fn claim_single_instance() -> bool {
+    // 仅测试构建：允许在用户已打开正式程序时并排运行无硬件输出版本做截图 / UI 回归。
+    #[cfg(feature = "snapshot")]
+    if std::env::var("FIELD75_SNAPSHOT_ALLOW_SECOND").ok().as_deref() == Some("1") {
+        return true;
+    }
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
@@ -8673,7 +9882,7 @@ mod ui_tests {
         assert!(!app.read_with(cx, |app, _| app.cloud_thumbnails_active()));
     }
 
-    /// 关于/更新页：第五分区可导航；可用、下载、就绪各状态都画出正确主按钮；
+    /// 关于/更新页：位于左侧菜单最下方；可用、下载、就绪各状态都画出正确主按钮；
     /// 后台事件只按当前请求 seq 更新状态；打开关于页不改变灯效。
     #[gpui::test]
     fn about_page_shows_update_states_and_polls_events(cx: &mut TestAppContext) {
@@ -8706,7 +9915,7 @@ mod ui_tests {
         assert_eq!(app.read_with(cx, |app, _| app.page), Page::About);
         assert_eq!(app.read_with(cx, |app, _| app.hub.state().effect), original_effect);
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(cx.debug_bounds("page-05").is_some(), "侧栏应有「05 关于」");
+        assert!(cx.debug_bounds("page-06").is_some(), "侧栏应有固定在最下方的「06 关于」");
         let page = cx.debug_bounds("about-page").expect("关于页应渲染");
         assert!(page.size.width > px(1000.) && page.size.height > px(500.));
         assert!(cx.debug_bounds("about-download-update").is_some(), "有更新应显示下载主按钮");
@@ -8865,6 +10074,165 @@ mod ui_tests {
             assert_eq!(app.scenes[1].auto_apps, vec!["game.exe".to_string()]);
         });
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui::test]
+    fn ai_config_only_activates_after_save_and_creative_apply_keeps_brightness(cx: &mut TestAppContext) {
+        let tmp = std::env::temp_dir().join(format!("field75-ai-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        cx.update(|cx| gpui_kit::base::init(cx));
+        let (app, cx) = cx.add_window_view(|window, cx| Field75App::new(window, cx));
+        cx.run_until_parked();
+        app.update(cx, |app, _cx| {
+            app.ai.settings_path = tmp.join("ai-settings.json");
+            app.ai.key_path = tmp.join("ai-key.dpapi");
+            app.ai.effective = None;
+            app.ai.effective_provider.clear();
+            app.ai.saved = false;
+            app.ai.using_env = false;
+            app.ai.api_key.clear();
+            app.ai.key_provider.clear();
+            app.ai.expanded = true;
+        });
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.ai_select_provider("magpie", window, cx);
+                assert!(app.ai.effective().is_none(), "只选择免 Key 服务不能立即激活 AI");
+                let draft = app.ai_draft_config(cx, false).expect("草稿仍应可用于获取模型");
+                assert_eq!(draft.model, "auto/deepseek-v4.1-flash");
+                app.ai_model_input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                assert!(app.ai_draft_config(cx, false).is_some(), "获取模型时允许模型框为空");
+                assert!(app.ai_draft_config(cx, true).is_none(), "真正保存 / 生成仍必须有模型名");
+                app.ai_model_input.update(cx, |input, cx| input.set_value(String::from("auto/deepseek-v4.1-flash"), window, cx));
+                app.ai_save_config(window, cx);
+                let active = app.ai.effective().expect("保存成功后 AI 配置才生效");
+                assert_eq!(active.base_url, "http://127.0.0.1:3425/v1");
+                assert_eq!(app.ai.effective_provider, "magpie");
+            });
+        });
+        assert!(tmp.join("ai-settings.json").is_file(), "保存应落盘非秘密设置");
+
+        app.update(cx, |app, cx| {
+            {
+                let mut st = app.hub.state.lock().unwrap();
+                st.effect = EffectKind::Gradient;
+                st.brightness = 37;
+                st.speed = 1.2;
+            }
+            let preset = creative::generate_local("粉白糖樱爱心，中心更亮", creative::CreativeMode::Static, 7, &app.model);
+            app.creative.output = Some(preset);
+            app.creative_apply(cx);
+        });
+        let st = app.read_with(cx, |app, _| app.hub.state());
+        assert_eq!(st.effect, EffectKind::Paint);
+        assert_eq!(st.brightness, 37, "应用创作结果必须保留用户当前全局亮度");
+
+        let plan = creative::AudioRecommendation {
+            title: "测试呼吸",
+            effect: EffectKind::Breath,
+            from: [255, 100, 60],
+            to: [255, 80, 110],
+            accent: [255, 220, 160],
+            speed: 0.7,
+            sensitivity: 0.85,
+            score: 0.5,
+            reason: String::new(),
+        };
+        app.update(cx, |app, cx| app.creative_apply_audio(plan, cx));
+        let st = app.read_with(cx, |app, _| app.hub.state());
+        assert_eq!(st.effect, EffectKind::Breath);
+        assert_eq!(st.brightness, 37, "应用音乐推荐必须保留用户当前全局亮度");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui::test]
+    fn ai_model_dropdown_closes_on_escape_and_outside_input(cx: &mut TestAppContext) {
+        cx.update(|cx| gpui_kit::base::init(cx));
+        let (app, cx) = cx.add_window_view(|window, cx| Field75App::new(window, cx));
+        cx.run_until_parked();
+        app.update(cx, |app, _cx| {
+            app.page = Page::Create;
+            app.cloud.attempted = true;
+            app.cloud.loading = false;
+            app.cloud.cards.clear();
+            app.cloud.error = Some("离线 UI 测试".into());
+            app.ai.expanded = true;
+            app.ai.models = vec![String::from("model-a"), String::from("model-b")];
+            app.ai.model = String::from("model-a");
+            app.ai.models_open = false;
+        });
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.ai_model_input.update(cx, |input, cx| input.set_value(String::from("model-a"), window, cx));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("ai-model-list").is_none(), "初始列表应收起");
+        let model_input = cx.debug_bounds("ai-model-input").expect("模型输入框应渲染");
+        cx.simulate_click(model_input.center(), Modifiers::default());
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        let focused = cx.update(|window, cx| app.read_with(cx, |app, cx| app.ai_model_input.read(cx).focus_handle(cx).is_focused(window)));
+        assert!(focused, "点击模型输入框后它应获得焦点");
+        app.update(cx, |app, _cx| app.ai.models_open = true);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("ai-model-list").is_some(), "测试前模型列表应展开");
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!app.read_with(cx, |app, _| app.ai.models_open), "Escape 应收起模型列表");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("ai-model-list").is_none());
+
+        app.update(cx, |app, _cx| app.ai.models_open = true);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ai-model-list").is_some());
+        let base_field = cx.debug_bounds("ai-base-field").expect("Base URL 输入框应渲染");
+        cx.simulate_click(base_field.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let (model_focused, base_focused, open) = cx.update(|window, cx| app.read_with(cx, |app, cx| {
+            (
+                app.ai_model_input.read(cx).focus_handle(cx).is_focused(window),
+                app.ai_base_input.read(cx).focus_handle(cx).is_focused(window),
+                app.ai.models_open,
+            )
+        }));
+        assert!(!open, "焦点移到其它输入框后应收起模型列表: model_focused={model_focused} base_focused={base_focused} open={open}");
+        assert!(cx.debug_bounds("ai-model-list").is_none());
+    }
+
+    #[gpui::test]
+    fn creative_empty_search_offers_clear_action_instead_of_retry(cx: &mut TestAppContext) {
+        cx.update(|cx| gpui_kit::base::init(cx));
+        let (app, cx) = cx.add_window_view(|window, cx| Field75App::new(window, cx));
+        cx.run_until_parked();
+        app.update(cx, |app, _cx| {
+            app.page = Page::Create;
+            app.cloud.kind = mhub::CloudKind::Still;
+            app.cloud.cards.clear();
+            app.cloud.total = 0;
+            app.cloud.attempted = true;
+            app.cloud.loading = false;
+            app.cloud.loading_more = false;
+            app.cloud.error = None;
+            app.cloud.keyword = String::from("没有结果的关键词");
+            app.cloud.pending_keyword = None;
+            app.cloud.search_deadline = None;
+            app.cloud.favorites_only = false;
+            app.cloud.loaded_at = Some(Instant::now());
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("creative-seed-clear").is_some(), "空搜索应提供清除搜索入口");
+        assert!(cx.debug_bounds("creative-seed-retry").is_none(), "正常空搜索不应伪装成载入失败");
+        assert!(cx.debug_bounds("creative-page").is_some());
     }
 }
 

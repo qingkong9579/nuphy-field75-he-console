@@ -101,6 +101,10 @@ pub struct AudioFrame {
     pub expansion_level: f32,
     /// 连续节拍强度（0..1）：活动能量的正向通量，快升慢落，不依赖固定阈值。
     pub beat_strength: f32,
+    /// 音色代理：对数频带上的频谱质心（0 最暖暗、1 最明亮），约 1.2 秒平滑。
+    pub brightness: f32,
+    /// 音色代理：频带谱平坦度（0 强音调、接近 1 噪声/宽带质感），约 1.2 秒平滑。
+    pub flatness: f32,
     /// 采集流仍在持续产出分析帧（打开麦克风/系统声音即 true；静音不会变 false）。
     pub active: bool,
     /// 最近 5 秒内活动能量曾超过门限（M HUB 的 isMusicActive）：决定待命动画与待命状态。
@@ -119,6 +123,8 @@ impl Default for AudioFrame {
             activity_energy: 0.0,
             expansion_level: 0.0,
             beat_strength: 0.0,
+            brightness: 0.0,
+            flatness: 0.0,
             active: false,
             music_active: false,
             source: AudioSource::None,
@@ -219,6 +225,8 @@ struct Analyzer {
     activity_avg: f32,
     activity_prev: f32,
     beat_strength: f32,
+    brightness_s: f32,
+    flatness_s: f32,
     /// 最近一次活动能量超过最低门限（0.001）的时刻；5 秒静默后 active 自动退出。
     last_activity: Option<Instant>,
     /// 最近 2 秒内每帧时域 RMS，用于计算相对响度起伏（expansion_level）。
@@ -248,6 +256,8 @@ impl Analyzer {
             activity_avg: 0.0,
             activity_prev: 0.0,
             beat_strength: 0.0,
+            brightness_s: 0.0,
+            flatness_s: 0.0,
             last_activity: None,
             expansion_window: VecDeque::with_capacity(80),
         }
@@ -315,14 +325,6 @@ impl Analyzer {
             // 相对峰值后再开平方：把 5%~20% 的弱频段抬到 0.2~0.45（Hive 输入不会这么暗）。
             norm[i] = (raw[i] / self.peak).clamp(0.0, 1.0).sqrt();
         }
-        // 攻击 40 ms / 释放 220 ms 的帧率无关指数平滑（Hive 用 expm1 的同一思路）。
-        for i in 0..BAND_COUNT {
-            let target = norm[i];
-            let tau = if target > self.bands_s[i] { 0.040 } else { 0.220 };
-            let k = 1.0 - (-dt / tau).exp();
-            self.bands_s[i] += (target - self.bands_s[i]) * k;
-        }
-
         // 活动能量在 AGC 前计算：取相邻三段平滑后的原始幅度，不跟随后级 AGC 的 1.8s 衰减。
         // raw 的满幅基准与旧峰值归一化的输入一致，×8 让单音/稀疏频段在 32 段平均后
         // 仍能跨过活动阈值（阈值 0.001，数字静音/极低底噪仍保持 inactive）。
@@ -333,6 +335,40 @@ impl Analyzer {
             act_bins[i] = ((raw[i] * 0.72 + left * 0.14 + right * 0.14) * 8.0).clamp(0.0, 1.0);
         }
         let activity_energy = act_bins.iter().sum::<f32>() / BAND_COUNT as f32;
+
+        // 可解释的声音质感代理：只用现有 32 段 FFT，不额外占 GPU，也不冒充乐器识别。
+        // 质心在 log-band 序号上做能量加权；平坦度是 raw 的几何均值 / 算术均值。
+        // 静音时保持上一有效音色：否则 1e-9 下限会让 0 输入算出 1.0，被误报为满宽带噪声。
+        if activity_energy > 0.001 {
+            let raw_sum = raw.iter().sum::<f32>();
+            if raw_sum > 1e-12 {
+                let centroid = raw
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| i as f32 * *v)
+                    .sum::<f32>()
+                    / raw_sum;
+                let brightness_now = (centroid / (BAND_COUNT - 1) as f32).clamp(0.0, 1.0);
+                let arithmetic = raw_sum / BAND_COUNT as f32;
+                let geometric = (raw
+                    .iter()
+                    .map(|v| v.max(1e-9).ln())
+                    .sum::<f32>()
+                    / BAND_COUNT as f32)
+                    .exp();
+                let flatness_now = (geometric / arithmetic.max(1e-12)).clamp(0.0, 1.0);
+                let tone_k = 1.0 - (-dt / 1.2).exp();
+                self.brightness_s += (brightness_now - self.brightness_s) * tone_k;
+                self.flatness_s += (flatness_now - self.flatness_s) * tone_k;
+            }
+        }
+        // 攻击 40 ms / 释放 220 ms 的帧率无关指数平滑（Hive 用 expm1 的同一思路）。
+        for i in 0..BAND_COUNT {
+            let target = norm[i];
+            let tau = if target > self.bands_s[i] { 0.040 } else { 0.220 };
+            let k = 1.0 - (-dt / tau).exp();
+            self.bands_s[i] += (target - self.bands_s[i]) * k;
+        }
 
         // 连续节拍强度：把原 60fps 下的帧系数换算成按 dt：平均 .82、回落 .58。
         let now = Instant::now();
@@ -406,6 +442,8 @@ impl Analyzer {
         f.activity_energy = activity_energy;
         f.expansion_level = expansion_level;
         f.beat_strength = self.beat_strength;
+        f.brightness = self.brightness_s;
+        f.flatness = self.flatness_s;
         f.active = true;
         f.music_active = music_active;
     }
@@ -625,6 +663,78 @@ mod tests {
         assert!(maxi.abs_diff(expected) <= 1, "max band {maxi}, expected {expected}");
         assert!(f.bands[maxi] > 0.5, "band value {}", f.bands[maxi]);
         assert!(f.level > 0.05, "level {}", f.level);
+    }
+
+    #[test]
+    fn timbre_proxies_distinguish_low_tone_from_broadband_noise() {
+        let tone_frame = Arc::new(Mutex::new(AudioFrame::default()));
+        let mut tone = Analyzer::new(48000.0, 1);
+        let tau = std::f32::consts::TAU;
+        let mut t = 0f32;
+        for _ in 0..70 {
+            let mut sig = |time: f32| 0.5 * (tau * 180.0 * time).sin();
+            run_window(&mut tone, &tone_frame, &mut sig, t, 0.033);
+            t += 0.033;
+        }
+        let a = *tone_frame.lock().unwrap();
+        assert!(a.brightness > 0.05 && a.brightness < 0.45, "tone centroid {}", a.brightness);
+        assert!(a.flatness < 0.12, "pure low tone should not look like broadband noise: {}", a.flatness);
+
+        let noise_frame = Arc::new(Mutex::new(AudioFrame::default()));
+        let mut noise = Analyzer::new(48000.0, 1);
+        let mut t = 0f32;
+        for _ in 0..70 {
+            let mut sig = |time: f32| {
+                let mut x = ((time * 48000.0) as u64).wrapping_mul(0x9e3779b97f4a7c15);
+                x ^= x >> 29;
+                x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+                ((x >> 40) as f32 / 16777216.0 * 2.0 - 1.0) * 0.35
+            };
+            run_window(&mut noise, &noise_frame, &mut sig, t, 0.033);
+            t += 0.033;
+        }
+        let b = *noise_frame.lock().unwrap();
+        assert!(b.brightness > a.brightness + 0.12, "noise centroid {} vs tone {}", b.brightness, a.brightness);
+        assert!(b.flatness > a.flatness + 0.12, "noise flatness {} vs tone {}", b.flatness, a.flatness);
+        assert!(b.flatness.is_finite() && b.brightness.is_finite());
+    }
+
+    #[test]
+    fn timbre_proxies_hold_during_silence_instead_of_claiming_broadband_noise() {
+        let frame = Arc::new(Mutex::new(AudioFrame::default()));
+        let mut an = Analyzer::new(48000.0, 1);
+        let tau = std::f32::consts::TAU;
+        let mut t = 0f32;
+        for _ in 0..70 {
+            let mut signal = |time: f32| 0.5 * (tau * 180.0 * time).sin();
+            run_window(&mut an, &frame, &mut signal, t, 0.033);
+            t += 0.033;
+        }
+        let voiced = *frame.lock().unwrap();
+        assert!(voiced.music_active, "有声音时应处于活动期");
+        assert!(voiced.flatness < 0.12, "持续低音不应被判成宽带噪声: {}", voiced.flatness);
+
+        for _ in 0..45 {
+            let mut silence = |_time: f32| 0.0;
+            run_window(&mut an, &frame, &mut silence, t, 0.033);
+            t += 0.033;
+        }
+        let quiet = *frame.lock().unwrap();
+        assert!(quiet.active, "采集流仍在产出帧");
+        assert!(quiet.music_active, "1.5 秒静音尚未到 5 秒待命阈值");
+        assert!(
+            (quiet.flatness - voiced.flatness).abs() < 0.02,
+            "静音应保持上一有效平坦度: before={}, after={}",
+            voiced.flatness,
+            quiet.flatness
+        );
+        assert!(
+            (quiet.brightness - voiced.brightness).abs() < 0.02,
+            "静音应保持上一有效亮度: before={}, after={}",
+            voiced.brightness,
+            quiet.brightness
+        );
+        assert!(quiet.flatness < 0.2, "静音不能被误报成宽带质感: {}", quiet.flatness);
     }
 
     #[test]
